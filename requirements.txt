@@ -1,0 +1,11 @@
+streamlit
+folium
+streamlit-folium
+branca
+numpy
+matplotlib
+plotly
+pandas
+pillow
+requests
+shapely

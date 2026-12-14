@@ -1,0 +1,61 @@
+{
+  "name": "Kendi Arazim",
+  "description": "Trakya kırsalı 4 tarlalı gerçek çalışma verisi (725 m, 950 m, 700 m Röle, 1700 m Uzak Tarla).",
+  "gateway": {
+    "name": "Ana Ev / Ağ Geçidi",
+    "lat": 41.215,
+    "lon": 27.515
+  },
+  "nodes": [
+    {
+      "id": 1,
+      "name": "Tarla 1",
+      "lat": 41.211545,
+      "lon": 27.50765,
+      "is_relay": false
+    },
+    {
+      "id": 2,
+      "name": "Tarla 2",
+      "lat": 41.20654,
+      "lon": 27.51342,
+      "is_relay": false
+    },
+    {
+      "id": 3,
+      "name": "Tarla 3 (Röle)",
+      "lat": 41.210787,
+      "lon": 27.521219,
+      "is_relay": true
+    },
+    {
+      "id": 4,
+      "name": "Tarla 4",
+      "lat": 41.204769,
+      "lon": 27.530101,
+      "is_relay": false
+    }
+  ],
+  "module_key": "E32_14DBM",
+  "h_gw_m": 7.0,
+  "g_gw_dbi": 3,
+  "h_node_m": 2.5,
+  "g_node_dbi": 2,
+  "crop_code": "AYCICEGI",
+  "season_mode": "Yaz Tepe Boy (2 m Mısır / Ayçiçeği)",
+  "analysis_date": "2026-07-20",
+  "clutter_pct": 50,
+  "crop_height_m": 1.9,
+  "offline_mode": false,
+  "manual_delta_h": 0.0,
+  "use_weather": true,
+  "failover_mode": false,
+  "parcel_data": null,
+  "map_center": [
+    41.215,
+    27.515
+  ],
+  "map_zoom": 14,
+  "map_basemap": "Esri Uydu",
+  "updated_at": "2026-12-14 17:26:43"
+}

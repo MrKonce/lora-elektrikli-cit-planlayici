@@ -1,0 +1,55 @@
+================================================================================
+LoRa_Elektrikli_Cit_Makale_v4 — FİNAL 4 TARLA YAZ SENARYOSU ÖZET VERİ RAPORU
+================================================================================
+Modül: E32-900T20D (ETSI Yasal Mod: +14 dBm)
+Antenler: Ev h_GW=7.0 m (3.0 dBi) | Tarla h_node=2.5 m (2.0 dBi)
+Yaz Koşulu: Ürün boyu=1.9 m, Clutter=%50 | İlkbahar Karşılaştırma: Ürün boyu=0,0 m, Clutter=%20
+Rakım Kaynağı: Open-Meteo Gerçek Rakım (Ev Rakımı: 70.0 m)
+
+--------------------------------------------------------------------------------
+1) ÖZET (ABSTRACT) YER TUTUCU DEĞERLERİ
+--------------------------------------------------------------------------------
+- En Uzak Tarla (Tarla 4, 1700.0 m):
+  * Link Marjı Kazancı : +4,46 dB (7,03 dB -> 11,49 dB)
+  * Monte Carlo PDR    : %96,1 -> %99,6 (+3,5 puan)
+- Günlük Enerji Tüketimi:
+  * Uç Tarla Düğümleri : 3,12–3,44 mAh/gün
+  * Ara Röle Düğümü    : 7,69 mAh/gün
+
+--------------------------------------------------------------------------------
+2) BÖLÜM 4.1 — 4 TARLA KESİN MESAFE, AZİMUT VE KOT FARKI (Δh)
+--------------------------------------------------------------------------------
+- Tarla 1: Mesafe = 725,0 m | Azimut = 238,0° (GB) | Kot Farkı Δh = +11,0 m
+- Tarla 2: Mesafe = 949,9 m | Azimut = 188,0° (G) | Kot Farkı Δh = -1,0 m
+- Tarla 3 (Röle): Mesafe = 700,1 m | Azimut = 132,0° (GD) | Kot Farkı Δh = +5,0 m
+- Tarla 4: Mesafe = 1700,0 m | Azimut = 132,0° (GD) | Kot Farkı Δh = +22,0 m
+
+--------------------------------------------------------------------------------
+3) TABLO 3 — DÜĞÜM KONUM VE 1. FRESNEL AÇIKLIĞI
+--------------------------------------------------------------------------------
+Düğüm | Mesafe (m) | Kot Farkı Δh (m) | 1. Fresnel Açıklığı (%)
+------|------------|------------------|------------------------
+Tarla 1 | 725,0 | +11,0 | %13,0
+Tarla 2 | 949,9 | -1,0 | %5,6
+Tarla 3 (Röle) | 700,1 | +5,0 | %-7,9
+Tarla 4 | 1700,0 | +22,0 | %36,0
+
+--------------------------------------------------------------------------------
+4) TABLO 4 — YAZ DÖNEMİ (+14 dBm ETSI) TEK vs. ÇOKLU ATLAMA BAŞARIMI
+--------------------------------------------------------------------------------
+Düğüm | Tek Atlama SF / Marj (dB) / PDR (%) | Çoklu Atlama SF / Marj (dB) / PDR (%) | Günlük Enerji (mAh/gün)
+------|-------------------------------------|---------------------------------------|-------------------------
+Tarla 1 | SF9 / 11,18 dB / %99,7 | — (Tek Atlama (Doğrudan)) | 3,12
+Tarla 2 | SF11 / 11,26 dB / %99,7 | — (Tek Atlama (Doğrudan)) | 3,44
+Tarla 3 (Röle) | SF10 / 12,23 dB / %99,9 | — (Tek Atlama (Doğrudan)) | 7,69
+Tarla 4 | SF11 / 7,03 dB / %96,1 | SF11 / 11,49 dB / %99,6 (Çoklu Atlama (Tarla 3 (Röle))) | 3,44
+
+--------------------------------------------------------------------------------
+5) BÖLÜM 5.1 & 5.2 — İLKBAHAR vs. YAZ RSSI, FRESNEL, MARJ VE ÇOKLU ATLAMA KAZANCI
+--------------------------------------------------------------------------------
+- Tarla 1 (725,0 m): İlkbahar RSSI=-94,09 dBm (Marj=29,03 dB, Fresnel=%77,5) | Yaz RSSI=-117,93 dBm (ΔRSSI=-23,84 dB, Tek Atlama Marj=11,18 dB, Fresnel=%13,0) | Aktif Rota: Tek Atlama (Doğrudan) (SF9, Marj=11,18 dB, PDR=%99,7)
+- Tarla 2 (949,9 m): İlkbahar RSSI=-99,27 dBm (Marj=23,85 dB, Fresnel=%34,7) | Yaz RSSI=-123,35 dBm (ΔRSSI=-24,08 dB, Tek Atlama Marj=11,26 dB, Fresnel=%5,6) | Aktif Rota: Tek Atlama (Doğrudan) (SF11, Marj=11,26 dB, PDR=%99,7)
+- Tarla 3 (Röle) (700,1 m): İlkbahar RSSI=-97,49 dBm (Marj=25,62 dB, Fresnel=%18,6) | Yaz RSSI=-119,89 dBm (ΔRSSI=-22,40 dB, Tek Atlama Marj=12,23 dB, Fresnel=%-7,9) | Aktif Rota: Tek Atlama (Doğrudan) (SF10, Marj=12,23 dB, PDR=%99,9)
+- Tarla 4 (1700,0 m): İlkbahar RSSI=-104,17 dBm (Marj=18,95 dB, Fresnel=%53,5) | Yaz RSSI=-127,58 dBm (ΔRSSI=-23,41 dB, Tek Atlama Marj=7,03 dB, Fresnel=%36,0) | Aktif Rota: Çoklu Atlama (Tarla 3 (Röle)) (SF11, Marj=11,49 dB, PDR=%99,6)
+
+-> En Uzak Tarla (Tarla 4, 1700,0 m) Çoklu Atlama Özeti: SF11 -> SF11, Marj 7,03 dB -> 11,49 dB (+4,46 dB kazanç), PDR %96,1 -> %99,6 (+3,5 puan artış).
