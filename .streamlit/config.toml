@@ -6,5 +6,3 @@ secondaryBackgroundColor = "#FFFFFF"
 textColor = "#0F172A"
 font = "sans serif"
 
-[server]
-port = 8502
