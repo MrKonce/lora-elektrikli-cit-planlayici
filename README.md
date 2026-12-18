@@ -2,7 +2,7 @@
 
 **Yazarlar:** Emre Konçe ve Alperen Hoçur — Tekirdağ Namık Kemal Üniversitesi, Çorlu Mühendislik Fakültesi EEMS413
 
-## Kurulum
+## Kurulum 
 
 ```bash
 pip install -r requirements.txt
