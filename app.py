@@ -1060,7 +1060,7 @@ def _build_data_health_badge_html(
     elif dem_status.get("synthetic_fallback") or not dem_status.get("ok", True):
         items.append(("1. Rakım (DEM)", "red", "3 DEM kaynağı da erişilemedi (Sentetik profil — 🔄 Yenile ile deneyin)"))
     elif dem_status.get("is_cached"):
-        items.append(("1. Rakım (DEM)", "yellow", f"Önbellek aktif: {dem_status.get('source', '.geo_cache.json')}"))
+        items.append(("1. Rakım (DEM)", "green", f"Gerçek DEM (Önbellek): {dem_status.get('source', '.geo_cache.json')}"))
     elif dem_status.get("is_live"):
         items.append(("1. Rakım (DEM)", "green", f"Canlı: {dem_status.get('source', 'Open-Meteo DEM')}"))
     else:
@@ -1092,7 +1092,18 @@ def _build_data_health_badge_html(
     if not weather_info.get("ok"):
         items.append(("4. Canlı Hava", "red", "Open-Meteo hava servisine erişilemedi (Standart atmosfer — 🔄 Yenile)"))
     elif weather_info.get("is_cached"):
-        items.append(("4. Canlı Hava", "yellow", f"Önbellek hava verisi ({weather_info.get('source', '')})"))
+        wx_fresh = False
+        wx_ts_str = str(weather_info.get("updated_at") or "").strip()
+        if wx_ts_str:
+            try:
+                wx_dt = datetime.datetime.strptime(wx_ts_str, "%d.%m.%Y %H:%M")
+                wx_fresh = (datetime.datetime.now() - wx_dt).total_seconds() <= 6 * 3600
+            except Exception:
+                wx_fresh = False
+        if wx_fresh:
+            items.append(("4. Canlı Hava", "green", f"Güncel Önbellek (<6 sa): {weather_info.get('temp_c', 15):.1f} °C, %{weather_info.get('rh_pct', 60):.0f} nem ({wx_ts_str})"))
+        else:
+            items.append(("4. Canlı Hava", "yellow", f"Önbellek hava verisi (>6 sa / eski): {weather_info.get('source', '')}"))
     else:
         items.append(("4. Canlı Hava", "green", f"Canlı: {weather_info.get('temp_c', 15):.1f} °C, %{weather_info.get('rh_pct', 60):.0f} nem"))
 
@@ -1257,15 +1268,16 @@ def main() -> None:
     # SOL KENAR ÇUBUĞU (Kontroller, Takvim/Uydu, Dışa Aktarım)
     # ------------------------------------------------------------------
     with st.sidebar:
-        hdr_c1, hdr_c2, hdr_c3 = st.columns([2.15, 1.45, 0.62], vertical_alignment="center")
+        hdr_c1, hdr_c2 = st.columns([1.6, 1.4], vertical_alignment="center")
         hdr_c1.markdown("**📂 Saha Profili**")
         sidebar_health_slot = hdr_c2.empty()
-        refresh_sources_clicked = hdr_c3.button(
-            "🔄",
+        sidebar_health_details_slot = st.empty()
+        refresh_sources_clicked = st.button(
+            "🔄 Veri Kaynaklarını Yenile",
             key="btn_refresh_all_sources",
+            use_container_width=True,
             help="5 açık kaynak veri servisini (DEM, Overpass, Sentinel-2, Hava, USD/TRY) canlı yenile",
         )
-        sidebar_health_details_slot = st.empty()
         all_profiles = list_profiles()
         profile_names = [p["name"] for p in all_profiles]
         if profile_names:
@@ -1555,7 +1567,7 @@ def main() -> None:
         ):
             _on_season_mode_change()
 
-        dt_col1, dt_col2 = st.columns([2.2, 1.1], vertical_alignment="bottom")
+        dt_col1, dt_col2 = st.columns([1.65, 1.35], vertical_alignment="bottom")
         analysis_date = dt_col1.date_input(
             "Analiz Tarihi (Günlük Takvim)",
             key="w_analysis_date",
@@ -1617,17 +1629,50 @@ def main() -> None:
             overpass_info=st.session_state.overpass_info,
         )
 
-        st.markdown(
-            f'<div class="pheno-card">'
-            f'<b>Bölge:</b> {pheno["region_name"]} | <b>Mevsim:</b> {pheno["season_tr"]}<br>'
-            f'<b>Mahsül:</b> {pheno["crop_name"]}<br>'
-            f'<b>Ekim / Hasat:</b> {pheno["sowing_est"]} → {pheno["harvest_est"]}<br>'
-            f'<b>Güncel Evre ({pheno["date_str"]}):</b> {pheno["stage_tr"]}<br>'
-            f'<b>Tahmini Ürün Boyu:</b> <code>{pheno["crop_height_m"]:.2f} m</code> | '
-            f'<b>Önerilen Yoğunluk:</b> <code>%{pheno["recommended_clutter_pct"]}</code>'
-            f'</div>',
-            unsafe_allow_html=True,
-        )
+        ov_cur = st.session_state.overpass_info
+        ov_zone_lbl = str((ov_cur or {}).get("zone_label", ""))
+        is_urban_overpass = bool(ov_cur and ov_cur.get("ok") and ("Şehir İçi" in ov_zone_lbl))
+        is_urban_display = bool(pheno.get("is_urban") or crop_code == "SEHIR" or is_urban_overpass)
+        urban_detail_str = ""
+        if is_urban_display:
+            ov_counts = (ov_cur or {}).get("counts") or {}
+            bldg_cnt = ov_counts.get("building") if (ov_cur and ov_cur.get("ok")) else None
+            avg_lvls = (ov_cur or {}).get("avg_building_levels") if (ov_cur and ov_cur.get("ok")) else None
+            est_bh = (
+                (ov_cur or {}).get("est_building_height_m")
+                or pheno.get("est_building_height_m")
+                or st.session_state.get("w_building_height_m", 9.6)
+            )
+            parts: list[str] = []
+            if bldg_cnt is not None:
+                parts.append(f"{int(bldg_cnt)} bina")
+            if avg_lvls is not None and est_bh:
+                parts.append(f"Ort. {float(avg_lvls):.1f} kat (~{float(est_bh):.1f} m)")
+            elif est_bh:
+                parts.append(f"Ort. Bina Boyu: ~{float(est_bh):.1f} m")
+            urban_detail_str = " | ".join(parts) if parts else "Yapılaşmış alan"
+
+            st.markdown(
+                f'<div class="pheno-card">'
+                f'<b>Bölge:</b> {pheno["region_name"]} | <b>Mevsim:</b> {pheno["season_tr"]}<br>'
+                f'<b>Ortam:</b> Kentsel Alan / Yapılaşma<br>'
+                f'<b>Yapılaşma ({pheno["date_str"]}):</b> {urban_detail_str}<br>'
+                f'<b>Önerilen Yoğunluk:</b> <code>%{pheno["recommended_clutter_pct"]}</code>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                f'<div class="pheno-card">'
+                f'<b>Bölge:</b> {pheno["region_name"]} | <b>Mevsim:</b> {pheno["season_tr"]}<br>'
+                f'<b>Mahsül:</b> {pheno["crop_name"]}<br>'
+                f'<b>Ekim / Hasat:</b> {pheno["sowing_est"]} → {pheno["harvest_est"]}<br>'
+                f'<b>Güncel Evre ({pheno["date_str"]}):</b> {pheno["stage_tr"]}<br>'
+                f'<b>Tahmini Ürün Boyu:</b> <code>{pheno["crop_height_m"]:.2f} m</code> | '
+                f'<b>Önerilen Yoğunluk:</b> <code>%{pheno["recommended_clutter_pct"]}</code>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
 
         if st.session_state.sentinel_info is not None:
             s2 = st.session_state.sentinel_info
@@ -1823,7 +1868,7 @@ def main() -> None:
             for nm, lv, ds in badge_items:
                 st.caption(f"{dot_emoji[lv]} **{nm}:** {ds}")
             if badge_has_issue:
-                st.caption("💡 Önbellekteki veya erişilemeyen servisleri canlı çekmek için üstteki **🔄** (Yenile) butonuna basın.")
+                st.caption("💡 Önbellekteki veya erişilemeyen servisleri canlı çekmek için üstteki **🔄 Veri Kaynaklarını Yenile** butonuna basın.")
 
     dc_violations = network_result.get("duty_cycle_violations", [])
     if dc_violations:
@@ -2092,10 +2137,19 @@ def main() -> None:
         with col_info:
             st.subheader("Aktif Senaryo Özeti")
             n_exp, c_loss = clutter_to_rf_params(clutter_pct)
+            if is_urban_display:
+                summary_env_line = (
+                    f"- **Bölge & Ortam:** {pheno['region_name']} / Kentsel Alan / Yapılaşma ({urban_detail_str})\n"
+                    f"- **Tarih:** {pheno['date_str']} ({pheno['season_tr']})\n"
+                )
+            else:
+                summary_env_line = (
+                    f"- **Bölge & Mahsül:** {pheno['region_name']} / {pheno['crop_name']}\n"
+                    f"- **Tarih & Evre:** {pheno['date_str']} ({pheno['season_tr']})\n"
+                )
             st.write(
-                f"- **Bölge & Mahsül:** {pheno['region_name']} / {pheno['crop_name']}\n"
-                f"- **Tarih & Evre:** {pheno['date_str']} ({pheno['season_tr']})\n"
-                f"- **Modül:** {MODULE_PROFILES[module_key]['short_label']}\n"
+                summary_env_line
+                + f"- **Modül:** {MODULE_PROFILES[module_key]['short_label']}\n"
                 f"- **Yol Kaybı Üssü (n):** `{n_exp:.2f}` (+{c_loss:.1f} dB clutter) | **σ:** `{shadowing_sigma_db:.0f} dB`\n"
                 + (
                     f"- **Ort. Bina Boyu (Şehir Modu):** `{effective_building_height_m:.1f} m`\n"

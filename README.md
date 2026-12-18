@@ -1,6 +1,6 @@
 # LoRa Tabanlı Kırsal & Şehir İçi 868 MHz RF Saha Planlayıcı
 
-> **Canlı Uygulama (Streamlit Community Cloud):** [Uygulamayı Tarayıcıda Aç](https://streamlit.io/cloud) *(Dağıtım URL'nizi buraya ekleyin)*
+> **Canlı Uygulama (Streamlit Community Cloud):** [Uygulamayı Tarayıcıda Aç](https://lora-elektrikli-cit-planlayici-nbkm7zd385qbeeeaoeady2.streamlit.app)
 
 **Yazarlar:** Emre Konçe ve Alperen Hoçur — Tekirdağ Namık Kemal Üniversitesi, Çorlu Mühendislik Fakültesi EEMS413
 
