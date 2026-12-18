@@ -22,6 +22,8 @@ from coverage_map import build_combined_coverage_png, build_coverage_png, comput
 from export_ieee import build_summary_tables, export_all_ieee_outputs, export_paper_summary_report
 from profile_manager import delete_profile, ensure_default_profiles, list_profiles, load_profile, save_profile
 from geo_services import (
+    CROP_PROFILES_TR,
+    GEO_CACHE_FILE,
     build_random_scenario,
     build_reference_scenario,
     calculate_azimuth_deg,
@@ -30,15 +32,26 @@ from geo_services import (
     estimate_daily_crop_and_season,
     fetch_recent_sentinel2_imagery_and_ndvi,
     fetch_usd_try_rate,
+    get_last_dem_status,
     get_link_elevation_profile,
     haversine_distance_m,
     parse_parcel_file,
 )
 from rf_engine import (
+    GW_ANTENNA_OPTIONS,
+    MODULE_PROFILES,
+    NODE_ANTENNA_OPTIONS,
+    RANDOM_SEED,
     analyze_fresnel_profile,
     build_hop_decision_summaries,
+    build_sample_validation_csv,
+    calculate_daily_energy,
+    calculate_duty_cycle_info,
     calculate_toa_ms,
+    check_etsi_compliance,
     clutter_to_rf_params,
+    compute_effective_pdr_pct,
+    evaluate_field_validation_csv,
     evaluate_network,
     generate_recommendations_and_bom,
     solve_fresnel_clearance_targets,
@@ -276,8 +289,10 @@ def run_all_tests() -> None:
         assert abs(p_t4["direct_sim"]["link_margin_db"] - 7.03) < 0.05
         assert abs(p_t4["route"]["active_margin_db"] - 11.49) < 0.05
         assert p_t4["route"]["relay_id"] == 3
+        assert p_t4["route"]["hop1_sim"]["optimal_sf"] == 11 and p_t4["route"]["hop2_sim"]["optimal_sf"] == 10
+        assert abs(p_t4["route"]["active_toa_ms"] - 989.19) < 0.05
         assert abs(p_t3["active_energy"]["mah_per_day_rail"] - 7.69) < 0.05
-        print("  Makale 4-Tarla Doğrulaması: BİREBİR KORUNDU (T4: 7.03 -> 11.49 dB, PDR %99.6)")
+        print("  Makale 4-Tarla Doğrulaması: BİREBİR KORUNDU (T4: 7.03 -> 11.49 dB, SF11+SF10, 989.19 ms)")
 
     # Düğüm bazlı h_node testi: Sadece Düğüm 4 yüksekliği 2.5 m -> 9.0 m yapılınca Düğüm 1 değişmemeli, Düğüm 4 iyileşmeli
     custom_nodes = [dict(n, h_node_m=(9.0 if n["id"] == 4 else 2.5)) for n in kendi["nodes"]]
@@ -297,8 +312,112 @@ def run_all_tests() -> None:
     hop_df = sum_tables["tablo2_tek_vs_coklu_atlama.csv"]
     assert "Teorik En İyi Röle Rotası" in hop_df.columns and "Anten Boyu (m)" in hop_df.columns
 
+    test_phase1_and_phase2_upgrades(kendi, paper_params, paper_res)
     test_ui_callbacks()
+    test_makale_v10_regression()
     print("TUM DOGRULAMA TESTLERI BASARIYLA GECTI!")
+
+
+def test_phase1_and_phase2_upgrades(
+    kendi: dict,
+    paper_params: dict,
+    paper_res: dict,
+) -> None:
+    """Bölüm 1 (Veri Hatları & Önbellek) ve Bölüm 2 (SX1262/Yagi, Şehir, 1M MC, Duty Cycle, Sekme 6) testleri."""
+    # 1.1 .geo_cache.json disk önbelleği ve DEM durum doğrulaması
+    assert GEO_CACHE_FILE.exists(), ".geo_cache.json oluşturulmalı"
+    dem_st = get_last_dem_status()
+    assert "level" in dem_st and dem_st["level"] in ("green", "yellow", "red")
+
+    # 1.2 Overpass başarısızlığında sessiz %20'ye düşmeme kontrolü (önbellekte olmayan okyanus koordinatı + 1ms timeout)
+    ov_fail = estimate_clutter_overpass({"lat": 12.3456, "lon": -45.6789}, [], timeout=0.001)
+    assert ov_fail["ok"] is False and ov_fail["clutter_pct"] is None
+
+    # 2.1 SX1262 (E22-900T22D) & RFM95W modülleri, Yönlü Yagi antenler ve ETSI EN 300 220 kontrolü
+    for mk in ("E22_14DBM", "E22_22DBM", "RFM95W_14DBM", "RFM95W_20DBM"):
+        assert mk in MODULE_PROFILES
+    assert MODULE_PROFILES["E22_14DBM"]["rx_ma"] < MODULE_PROFILES["E32_14DBM"]["rx_ma"]
+    assert MODULE_PROFILES["E22_14DBM"]["sens_offset_db"] < 0.0
+    for yagi_g in (6, 9, 12):
+        assert yagi_g in GW_ANTENNA_OPTIONS and yagi_g in NODE_ANTENNA_OPTIONS
+
+    e22_res = evaluate_network(
+        kendi["gateway"], kendi["nodes"], dict(paper_params, module_key="E22_14DBM", offline_mode=True)
+    )
+    e32_res = evaluate_network(
+        kendi["gateway"], kendi["nodes"], dict(paper_params, module_key="E32_14DBM", offline_mode=True)
+    )
+    assert e22_res["nodes"][0]["direct_sim"]["link_margin_db"] > e32_res["nodes"][0]["direct_sim"]["link_margin_db"]
+    assert e22_res["nodes"][0]["active_energy"]["mah_per_day_rail"] < e32_res["nodes"][0]["active_energy"]["mah_per_day_rail"]
+
+    etsi_ok = check_etsi_compliance("E22_14DBM", 2.0, [2.0])
+    etsi_yagi = check_etsi_compliance("E22_14DBM", 9.0, [2.0])
+    etsi_high_p = check_etsi_compliance("E22_22DBM", 3.0, [2.0])
+    assert etsi_ok["is_compliant"] is True and etsi_ok["severity"] == "green"
+    assert etsi_yagi["is_compliant"] is False and etsi_yagi["severity"] == "yellow"
+    assert "ETSI EN 300 220 yasal sınırının üzerinde — yalnızca teorik kıyaslama" in etsi_yagi["message"]
+    assert etsi_high_p["is_compliant"] is False and etsi_high_p["severity"] == "red"
+
+    # 2.2 Şehir & Yarı-Kentsel Modu, 50 m çatı anten sınırı ve σ (4 / 6 / 8 dB) kontrolü
+    assert "SEHIR" in CROP_PROFILES_TR
+    urban_pheno = estimate_daily_crop_and_season(41.1591, 27.8041, datetime.date(2026, 7, 20), "SEHIR")
+    assert urban_pheno["is_urban"] is True and urban_pheno["crop_height_m"] == 0.0
+
+    street_nodes = [dict(n, h_node_m=2.5) for n in kendi["nodes"][:2]]
+    roof_nodes = [dict(n, h_node_m=32.0) for n in kendi["nodes"][:2]]
+    urban_street = evaluate_network(
+        kendi["gateway"],
+        street_nodes,
+        dict(paper_params, offline_mode=True, h_gw_m=35.0, building_height_m=18.0, clutter_pct=75, shadowing_sigma_db=8.0),
+    )
+    urban_roof = evaluate_network(
+        kendi["gateway"],
+        roof_nodes,
+        dict(paper_params, offline_mode=True, h_gw_m=35.0, building_height_m=18.0, clutter_pct=75, shadowing_sigma_db=8.0),
+    )
+    assert urban_roof["nodes"][0]["h_node_m"] == 32.0
+    assert urban_roof["nodes"][0]["direct_sim"]["link_margin_db"] > urban_street["nodes"][0]["direct_sim"]["link_margin_db"]
+
+    # 2.3 1.000.000x float32 Monte Carlo, bağımsız seed (RANDOM_SEED + node_id) ve 60 kutulu histogram
+    mc1m_res = evaluate_network(
+        kendi["gateway"],
+        kendi["nodes"],
+        dict(paper_params, offline_mode=True, mc_trials=1_000_000, shadowing_sigma_db=6.0),
+    )
+    seeds_seen = set()
+    for nd_r in mc1m_res["nodes"]:
+        dsim_1m = nd_r["direct_sim"]
+        assert dsim_1m["mc_trials"] == 1_000_000
+        assert dsim_1m["random_seed"] == RANDOM_SEED + nd_r["id"]
+        seeds_seen.add(dsim_1m["random_seed"])
+        assert len(dsim_1m["hist_counts"]) == 60 and len(dsim_1m["hist_edges"]) == 61
+        assert sum(dsim_1m["hist_counts"]) == 1_000_000
+    assert len(seeds_seen) == 4
+
+    # 2.4 ETSI %1 Duty Cycle, Alarm Tekrar Gönderimi (1 - (1 - PDR)^k) ve 15 dB Hedef Marj
+    dc_bad = calculate_duty_cycle_info(sf=12, packet_interval_min=1.0)
+    dc_good = calculate_duty_cycle_info(sf=10, packet_interval_min=60.0)
+    assert dc_bad["exceeds_etsi_1pct"] is True and dc_good["exceeds_etsi_1pct"] is False
+    assert abs(compute_effective_pdr_pct(80.0, 3) - 99.2) < 0.01
+    en_k1 = calculate_daily_energy(10, "E32_14DBM", alarm_attempts=1)
+    en_k3 = calculate_daily_energy(10, "E32_14DBM", alarm_attempts=3)
+    assert en_k3["mah_per_day_rail"] > en_k1["mah_per_day_rail"] and en_k3["extra_retry_mah_rail"] > 0.0
+
+    res_m15 = evaluate_network(
+        kendi["gateway"], kendi["nodes"], dict(paper_params, offline_mode=True, target_margin_db=15.0)
+    )
+    assert res_m15["nodes"][0]["direct_sim"]["optimal_sf"] >= e32_res["nodes"][0]["direct_sim"]["optimal_sf"]
+
+    # 2.5 6. Saha Doğrulama (Validation) örnek CSV şablonu ve RMSE/MAE hesaplama
+    sample_csv = build_sample_validation_csv(paper_res)
+    val_out = evaluate_field_validation_csv(sample_csv.encode("utf-8-sig"), paper_res)
+    assert val_out["ok"] is True and val_out["count"] == 4
+    assert 0.5 < val_out["rmse_rssi_db"] < 3.5 and 0.5 < val_out["mae_rssi_db"] < 3.0
+    assert val_out["rmse_snr_db"] is not None and val_out["rmse_pdr_pct"] is not None
+
+    walk_csv = "mesafe_m;olculen_rssi_dbm\n350;-102,5\n900;-113,0\n"
+    walk_out = evaluate_field_validation_csv(walk_csv, paper_res)
+    assert walk_out["ok"] is True and walk_out["count"] == 2
 
 
 def test_ui_callbacks() -> None:
@@ -316,6 +435,8 @@ def test_ui_callbacks() -> None:
         assert st.session_state.active_profile_name == "Kendi Arazim"
         assert st.session_state.w_profile_select == "Kendi Arazim"
         assert st.session_state.new_prof_name_box == ""
+        assert st.session_state.w_analysis_date == today
+        assert st.session_state.w_season_mode == "Takvim & Uydu Otomatik (Güncel)"
 
         # 1) "📅 Bugün" butonu eski profil tarihini bugüne çekmeli
         st.session_state.w_analysis_date = datetime.date(2026, 7, 20)
@@ -340,31 +461,70 @@ def test_ui_callbacks() -> None:
         lora_app._on_crop_code_change()
         assert st.session_state.w_analysis_date == manual_dt
 
-        # 4) "+ Yeni" ile yeni profil oluştur -> düğüm bazlı h_node, harita altlığı/modu dahil tüm ayarlar kaydedilmeli
-        st.session_state.hnode_1 = 6.5
-        st.session_state.gnode_1 = 5
+        # 4) "+ Yeni" ile yeni profil oluştur -> eski 4 tarlayı kopyalamamalı, tertemiz boş saha açmalı
         st.session_state.map_basemap = "OpenStreetMap (Sokak)"
-        st.session_state.click_mode = "Tarla Ekle"
         st.session_state.cov_view_mode = "Tarla/Röle Kapsaması"
         st.session_state.new_prof_name_box = f"  {test_prof_name}  "
         lora_app._on_profile_create_click()
         assert st.session_state.active_profile_name == test_prof_name
         assert st.session_state.w_profile_select == test_prof_name
         assert st.session_state.new_prof_name_box == ""
+        assert st.session_state.blank_awaiting_home is True
+        assert st.session_state.nodes == []
         created_p = load_profile(test_prof_name)
-        assert created_p is not None
-        assert created_p["nodes"][0]["h_node_m"] == 6.5 and created_p["nodes"][0]["g_node_dbi"] == 5
+        assert created_p is not None and len(created_p["nodes"]) == 0
         assert created_p["map_basemap"] == "OpenStreetMap (Sokak)"
         assert created_p["click_mode"] == "Tarla Ekle"
-        assert created_p["cov_view_mode"] == "Tarla/Röle Kapsaması"
-        assert st.session_state.w_analysis_date == manual_dt
+        assert created_p["season_mode"] == "Takvim & Uydu Otomatik (Güncel)"
 
-        # 4b) Mevcut tüm kayıtlı profiller (eski şemalı profiller dahil) hatasız yüklenebilmeli
+        # Boş sahaya 1 tarla ekleyip düğüm bazlı h_node/g_node ile Kaydet testi
+        st.session_state.nodes = [{
+            "id": 1,
+            "name": "Tarla 1",
+            "lat": 41.2100,
+            "lon": 27.5100,
+            "is_relay": False,
+            "h_node_m": 6.5,
+            "g_node_dbi": 5,
+        }]
+        lora_app._seed_node_widget_keys(st.session_state.nodes)
+        st.session_state.hnode_1 = 6.5
+        st.session_state.gnode_1 = 5
+        st.session_state.w_analysis_date = manual_dt
+        st.session_state.analysis_date_manual_override = True
+        lora_app._on_profile_save_click()
+        saved_nodes_p = load_profile(test_prof_name)
+        assert saved_nodes_p is not None
+        assert saved_nodes_p["nodes"][0]["h_node_m"] == 6.5 and saved_nodes_p["nodes"][0]["g_node_dbi"] == 5
+
+        # 4b) Mevcut tüm kayıtlı profiller (50 m çatı anten sınırı ve Yagi dahil) hatasız yüklenebilmeli
         for existing_prof in list_profiles():
             lora_app._apply_profile_to_state(existing_prof)
-            assert all(0.5 <= float(n["h_node_m"]) <= 15.0 for n in st.session_state.nodes)
-        lora_app._apply_profile_to_state(created_p)
+            assert all(0.5 <= float(n["h_node_m"]) <= 50.0 for n in st.session_state.nodes)
+        lora_app._apply_profile_to_state(saved_nodes_p)
         assert st.session_state.nodes[0]["h_node_m"] == 6.5
+
+        # 4c) Overpass çöktüğünde sessizce %20'ye düşmeme + 5 noktalı sağlık rozeti + çatı (35 m / 9 dBi Yagi) kontrolü
+        st.session_state.w_clutter_pct = 75
+        st.session_state.clutter_pct = 75
+        st.session_state.overpass_info = {"ok": False, "clutter_pct": None}
+        lora_app._sync_auto_phenology_for_date(today)
+        assert st.session_state.w_clutter_pct == 75, "Overpass başarısızken yoğunluk %20'ye sıfırlanmamalı!"
+
+        badge_html, badge_items, badge_issue = lora_app._build_data_health_badge_html(
+            get_last_dem_status(),
+            st.session_state.overpass_info,
+            None,
+            {"ok": True, "is_cached": False, "temp_c": 18.0, "rh_pct": 55.0},
+            {"ok": True, "is_live": True, "rate": 51.2, "updated_at": "test"},
+            False,
+        )
+        assert len(badge_items) == 5 and badge_issue is True and "health-dot" in badge_html
+
+        st.session_state.hnode_1 = 35.0
+        st.session_state.gnode_1 = 9
+        lora_app._sync_nodes_from_widgets()
+        assert st.session_state.nodes[0]["h_node_m"] == 35.0 and st.session_state.nodes[0]["g_node_dbi"] == 9
 
         # 5) "Kaydet", "pending_profile_action" ve "Sil" hatasız çalışmalı
         st.session_state.w_h_gw_m = 8.5
@@ -380,6 +540,59 @@ def test_ui_callbacks() -> None:
         assert st.session_state.w_profile_select == "Kendi Arazim"
     finally:
         delete_profile(test_prof_name)
+
+
+def test_makale_v10_regression() -> None:
+    """13. Makale v10 Son Regresyon Doğrulaması (Referans 4 Tarla, 1.000 MC, +14 dBm, σ=4 dB, Yaz 1.9m/%50)."""
+    gw, nodes = build_reference_scenario(41.2150, 27.5150)
+    params_v10 = {
+        "module_key": "E32_14DBM",
+        "h_gw_m": 7.0,
+        "g_gw_dbi": 3,
+        "h_node_m": 2.5,
+        "g_node_dbi": 2,
+        "clutter_pct": 50,
+        "crop_height_m": 1.9,
+        "building_height_m": 0.0,
+        "offline_mode": False,
+        "manual_delta_h": 0.0,
+        "failover_mode": False,
+        "weather_extra_loss_db": 0.0,
+        "mc_trials": 1000,
+        "shadowing_sigma_db": 4.0,
+        "target_margin_db": 10.0,
+        "packet_interval_min": 60.0,
+        "alarm_attempts": 1,
+    }
+    res = evaluate_network(gw, nodes, params_v10)
+    t1, t2, t3, t4 = res["nodes"]
+
+    # Mesafeler: 725 m, 950 m, 700 m, 1700 m
+    expected_dists = [725.0, 950.0, 700.0, 1700.0]
+    for r, exp_d in zip(res["nodes"], expected_dists):
+        assert abs(r["dist_m"] - exp_d) < 1.0, f"{r['name']} mesafe hatası: {r['dist_m']} != {exp_d}"
+
+    if res["api_online"]:
+        # Link Marjı ve Çoklu Atlama SF / ToA / PDR tutarlılığı
+        assert abs(t1["direct_sim"]["link_margin_db"] - 11.18) < 0.05
+        assert abs(t2["direct_sim"]["link_margin_db"] - 11.26) < 0.05
+        assert abs(t3["direct_sim"]["link_margin_db"] - 12.23) < 0.05
+        assert abs(t4["direct_sim"]["link_margin_db"] - 7.03) < 0.05
+        assert t4["route"]["relay_id"] == 3
+        assert t4["route"]["hop1_sim"]["optimal_sf"] == 11 and t4["route"]["hop2_sim"]["optimal_sf"] == 10
+        assert abs(t4["route"]["active_margin_db"] - 11.49) < 0.05
+        assert abs(t4["route"]["active_toa_ms"] - 989.19) < 0.05
+        assert t4["route"]["active_pdr_pct"] > t4["direct_sim"]["pdr_pct"]
+        assert t4["route"]["active_pdr_pct"] >= 97.0
+
+    # Tablo 3 (ToA & Enerji SF7-SF12) ve Tablo 4 (Önerilen BOM Maliyeti) doğrulaması
+    adv = generate_recommendations_and_bom(res)
+    tables = build_summary_tables(res, adv["bom_df"])
+    tablo3 = tables["tablo3_toa_ve_enerji_sf7_sf12.csv"]
+    tablo4 = tables["tablo4_onerilen_bom_maliyet.csv"]
+    assert len(tablo3) == 6, "Tablo 3 SF7-SF12 (6 satır) içermeli."
+    assert not tablo4.empty and "Baz USD ($)" in tablo4.columns and "Toplam Tutar (TL)" in tablo4.columns
+    print("  Makale v10 Regresyon Doğrulaması: BASARILI (725/950/700/1700 m, SF11+SF10, 989.19 ms, Tablo 3 & 4 uyumlu)")
 
 
 if __name__ == "__main__":

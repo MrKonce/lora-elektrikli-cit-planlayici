@@ -1011,20 +1011,31 @@ def export_all_ieee_outputs(
     _save_ieee_fig(fig3a, p3a)
     generated_files.append(str(p3a))
 
-    # Fig 3b: Günlük Enerji Tüketimi
+    # Fig 3b: Günlük Enerji Tüketimi (Makale 3 ana E32 modu + seçili modül farklıysa ek sütun)
     fig3b, ax3b = plt.subplots(figsize=(4.8, 3.3))
     x_sf = np.arange(len(sfs))
-    w3 = 0.25
-    colors3 = {"E32_14DBM": "#16A34A", "E32_20DBM": "#D97706", "E32_30DBM": "#DC2626"}
+    active_mk = str(params.get("module_key", "E32_14DBM"))
+    fig3b_keys = ["E32_14DBM", "E32_20DBM", "E32_30DBM"]
+    if active_mk in MODULE_PROFILES and active_mk not in fig3b_keys:
+        fig3b_keys.append(active_mk)
+    n_mods = len(fig3b_keys)
+    w3 = 0.25 if n_mods <= 3 else round(0.80 / n_mods, 3)
+    colors3 = {
+        "E32_14DBM": "#16A34A",
+        "E32_20DBM": "#D97706",
+        "E32_30DBM": "#DC2626",
+    }
     max_mah = 1.0
-    for idx_m, (mkey, mprof) in enumerate(MODULE_PROFILES.items()):
+    for idx_m, mkey in enumerate(fig3b_keys):
+        mprof = MODULE_PROFILES[mkey]
         mahs = [calculate_daily_energy(sf, mkey, is_relay=False)["mah_per_day_rail"] for sf in sfs]
         max_mah = max(max_mah, max(mahs))
+        offset_x = (idx_m - (n_mods - 1) / 2.0) * w3
         ax3b.bar(
-            x_sf + (idx_m - 1) * w3,
+            x_sf + offset_x,
             mahs,
             width=w3,
-            color=colors3[mkey],
+            color=colors3.get(mkey, mprof.get("color", "#0284C7")),
             edgecolor="#0F172A",
             linewidth=0.6,
             label=mprof["short_label"],

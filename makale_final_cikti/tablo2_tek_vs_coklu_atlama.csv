@@ -1,5 +1,0 @@
-﻿Düğüm,Mesafe (m),Tek Atlama SF,Tek Atlama Marj (dB),Tek Atlama PDR (%),Tek Atlama ToA (ms),Çoklu/Aktif Rota,Aktif Marj (dB),Aktif PDR (%),Aktif ToA (ms),Marj Kazancı (dB),PDR Kazancı (%)
-Tarla 1,725.0,SF9,11.18,99.7,164.86,Tek Atlama (Doğrudan),11.18,99.7,164.86,0.0,0.0
-Tarla 2,949.9,SF11,11.26,99.7,659.46,Tek Atlama (Doğrudan),11.26,99.7,659.46,0.0,0.0
-Tarla 3 (Röle),700.1,SF10,12.23,99.9,329.73,Tek Atlama (Doğrudan),12.23,99.9,329.73,0.0,0.0
-Tarla 4,1700.0,SF11,7.03,96.1,659.46,Çoklu Atlama (Tarla 3 (Röle)),11.49,99.6,989.19,4.46,3.5

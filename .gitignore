@@ -5,3 +5,9 @@ venv/
 _yedek*/
 .DS_Store
 *.log
+.geo_cache.json
+.fx_cache.json
+AGENTS.md
+LoRa_Baslat.bat
+cikti_makale/
+makale_final_cikti/

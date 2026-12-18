@@ -10,8 +10,11 @@ from __future__ import annotations
 import datetime
 import json
 import math
+import re
+import threading
 import time
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -35,9 +38,74 @@ class _TransientApiError(Exception):
 EARTH_RADIUS_M = 6_371_000.0
 BASE_USD_TRY = 50.0
 FX_CACHE_FILE = Path(__file__).resolve().parent / ".fx_cache.json"
+GEO_CACHE_FILE = Path(__file__).resolve().parent / ".geo_cache.json"
 DEFAULT_HEADERS = {
-    "User-Agent": "LoRaCitPlanlayici-MuhendislikAraci/1.1 (https://localhost)"
+    "User-Agent": "LoRaCitPlanlayici-MuhendislikAraci/1.2 (https://localhost)"
 }
+
+_GEO_CACHE_LOCK = threading.Lock()
+_GEO_CACHE_MEM: dict[str, Any] | None = None
+_LAST_DEM_STATUS: dict[str, Any] = {
+    "ok": True,
+    "level": "yellow",
+    "source": "Henüz sorgulanmadı",
+    "is_live": False,
+    "is_cached": False,
+    "synthetic_fallback": False,
+}
+
+
+def _get_geo_cache() -> dict[str, Any]:
+    """Disk tabanlı .geo_cache.json önbelleğini belleğe yükler ve alt sözlükleri hazırlar."""
+    global _GEO_CACHE_MEM
+    with _GEO_CACHE_LOCK:
+        if _GEO_CACHE_MEM is None:
+            loaded: dict[str, Any] = {}
+            if GEO_CACHE_FILE.exists():
+                try:
+                    raw = json.loads(GEO_CACHE_FILE.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        loaded = raw
+                except Exception:
+                    loaded = {}
+            for sub in ("elevation", "overpass", "sentinel2", "ndvi_points", "weather"):
+                if not isinstance(loaded.get(sub), dict):
+                    loaded[sub] = {}
+            _GEO_CACHE_MEM = loaded
+        return _GEO_CACHE_MEM
+
+
+def _flush_geo_cache() -> None:
+    """Bellekteki .geo_cache.json verisini atomik/güvenli biçimde diske yazar."""
+    with _GEO_CACHE_LOCK:
+        if _GEO_CACHE_MEM is None:
+            return
+        try:
+            tmp_path = GEO_CACHE_FILE.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(_GEO_CACHE_MEM, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_path.replace(GEO_CACHE_FILE)
+        except Exception:
+            try:
+                GEO_CACHE_FILE.write_text(
+                    json.dumps(_GEO_CACHE_MEM, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            except Exception:
+                pass
+
+
+def get_last_dem_status() -> dict[str, Any]:
+    """Son DEM (rakım) sorgusunun sağlık/kaynak durumunu döndürür."""
+    return dict(_LAST_DEM_STATUS)
+
+
+CLUTTER_GUIDE_PRESETS_TR: list[tuple[str, int | None]] = [
+    ("Rehberden Hızlı Yoğunluk Seçin...", None),
+    ("%10–20 Açık tarla / ova (→ %15)", 15),
+    ("%30–40 Seyrek ağaçlık / köy içi (→ %35)", 35),
+    ("%50–60 Yarı kentsel / TOKİ-site (→ %55)", 55),
+    ("%70–80 Sıkışık şehir merkezi / dar sokaklar (→ %75)", 75),
+    ("%90 Yüksek katlı yoğun merkez (→ %90)", 90),
+]
 
 OVERPASS_MIRRORS = [
     "https://overpass.openstreetmap.fr/api/interpreter",
@@ -156,6 +224,14 @@ CROP_PROFILES_TR: dict[str, dict[str, Any]] = {
         "max_height_m": 0.0,
         "stubble_height_m": 0.0,
         "bare": True,
+    },
+    "SEHIR": {
+        "name": "Şehir / Yapılaşmış Alan Modu",
+        "sowing_window": "Yapılaşmış kentsel / yarı-kentsel doku",
+        "harvest_window": "Yıl boyu sabit bina & sokak engeli",
+        "max_height_m": 0.0,
+        "stubble_height_m": 0.0,
+        "urban": True,
     },
 }
 
@@ -458,6 +534,55 @@ def _cached_open_meteo_elevation_chunk(
     return tuple(float(v) for v in elevs)
 
 
+def _fetch_opentopodata_chunk(
+    chunk_coords: tuple[tuple[float, float], ...],
+    timeout: float = 7.5,
+) -> tuple[tuple[float, ...], str]:
+    """Yedek 1: OpenTopoData (eudem25m -> srtm30m) üzerinden rakım dizisi çeker."""
+    loc_str = "|".join(f"{pt[0]:.5f},{pt[1]:.5f}" for pt in chunk_coords)
+    for dataset in ("eudem25m", "srtm30m"):
+        try:
+            resp = requests.get(
+                f"https://api.opentopodata.org/v1/{dataset}",
+                params={"locations": loc_str},
+                headers=DEFAULT_HEADERS,
+                timeout=timeout,
+            )
+            if resp.status_code != 200:
+                continue
+            results = resp.json().get("results", [])
+            if not isinstance(results, list) or len(results) != len(chunk_coords):
+                continue
+            vals = [r.get("elevation") for r in results]
+            if any(v is None for v in vals):
+                continue
+            return tuple(float(v) for v in vals), f"OpenTopoData ({dataset})"
+        except Exception:
+            continue
+    raise _TransientApiError("OpenTopoData yanıt vermedi")
+
+
+def _fetch_open_elevation_chunk(
+    chunk_coords: tuple[tuple[float, float], ...],
+    timeout: float = 8.0,
+) -> tuple[float, ...]:
+    """Yedek 2: Open-Elevation API üzerinden rakım dizisi çeker."""
+    resp = requests.post(
+        "https://api.open-elevation.com/api/v1/lookup",
+        json={"locations": [{"latitude": float(la), "longitude": float(lo)} for la, lo in chunk_coords]},
+        headers=DEFAULT_HEADERS,
+        timeout=timeout,
+    )
+    resp.raise_for_status()
+    results = resp.json().get("results", [])
+    if not isinstance(results, list) or len(results) != len(chunk_coords):
+        raise _TransientApiError("Open-Elevation geçersiz rakım dizisi")
+    vals = [r.get("elevation") for r in results]
+    if any(v is None for v in vals):
+        raise _TransientApiError("Open-Elevation eksik rakım değeri")
+    return tuple(float(v) for v in vals)
+
+
 def fetch_elevation_profile_batch(
     coord_pairs: list[tuple[float, float]],
     cache: dict[tuple[float, float], float] | None = None,
@@ -465,9 +590,14 @@ def fetch_elevation_profile_batch(
     chunk_size: int = 90,
 ) -> tuple[list[float] | None, bool]:
     """
-    Open-Meteo Elevation API üzerinden toplu rakım verisi çeker (@st.cache_data ttl=3600 destekli).
-    API hata verirse (None, False) döndürerek uygulamanın çökmesini önler.
+    3 Katmanlı Rakım (DEM) Hattı + .geo_cache.json Disk Önbelleği:
+      1) Birincil: Open-Meteo Elevation API
+      2) Disk Önbelleği (.geo_cache.json): Birincil API gecikir/hata verirse kayıtlı gerçek uydu rakımı
+      3) Yedek 1: OpenTopoData (eudem25m / srtm30m)
+      4) Yedek 2: Open-Elevation API
+    Tümü başarısız olursa (None, False) döndürür.
     """
+    global _LAST_DEM_STATUS
     if not coord_pairs:
         return [], True
 
@@ -480,16 +610,148 @@ def fetch_elevation_profile_batch(
             missing_unique.append(key)
             seen_missing.add(key)
 
-    if missing_unique:
+    if not missing_unique:
+        if _LAST_DEM_STATUS.get("source") == "Henüz sorgulanmadı":
+            _LAST_DEM_STATUS = {
+                "ok": True,
+                "level": "green",
+                "source": "Open-Meteo Gerçek Rakım (Oturum Önbelleği)",
+                "is_live": True,
+                "is_cached": False,
+                "synthetic_fallback": False,
+            }
+        return [float(local_cache[k]) for k in rounded_keys], True
+
+    geo_disk = _get_geo_cache()
+    disk_elev_map: dict[str, Any] = geo_disk["elevation"]
+    now_date = datetime.date.today().isoformat()
+    disk_dirty = False
+
+    # 1) Birincil: Open-Meteo Elevation API
+    primary_ok = True
+    for start in range(0, len(missing_unique), chunk_size):
+        chunk = tuple(missing_unique[start : start + chunk_size])
         try:
-            for start in range(0, len(missing_unique), chunk_size):
-                chunk = tuple(missing_unique[start : start + chunk_size])
-                elevs = _cached_open_meteo_elevation_chunk(chunk, timeout=float(timeout))
-                for key, val in zip(chunk, elevs):
-                    local_cache[key] = float(val)
+            elevs = _cached_open_meteo_elevation_chunk(chunk, timeout=float(timeout))
+            for key, val in zip(chunk, elevs):
+                fval = float(val)
+                local_cache[key] = fval
+                dkey = f"{key[0]:.5f},{key[1]:.5f}"
+                if disk_elev_map.get(dkey, {}).get("elev") != round(fval, 2):
+                    disk_elev_map[dkey] = {"elev": round(fval, 2), "src": "Open-Meteo", "ts": now_date}
+                    disk_dirty = True
         except Exception:
+            primary_ok = False
+            break
+
+    if disk_dirty:
+        _flush_geo_cache()
+
+    if primary_ok and all(k in local_cache for k in rounded_keys):
+        _LAST_DEM_STATUS = {
+            "ok": True,
+            "level": "green",
+            "source": "Open-Meteo Gerçek Rakım",
+            "is_live": True,
+            "is_cached": False,
+            "synthetic_fallback": False,
+        }
+        return [float(local_cache[k]) for k in rounded_keys], True
+
+    # 2) Birincil geciktiyse önce .geo_cache.json içindeki gerçek uydu rakımlarını kontrol et
+    still_missing: list[tuple[float, float]] = []
+    used_disk = False
+    for key in missing_unique:
+        if key in local_cache:
+            continue
+        dkey = f"{key[0]:.5f},{key[1]:.5f}"
+        entry = disk_elev_map.get(dkey)
+        if isinstance(entry, dict) and "elev" in entry:
+            local_cache[key] = float(entry["elev"])
+            used_disk = True
+        elif isinstance(entry, (int, float)):
+            local_cache[key] = float(entry)
+            used_disk = True
+        else:
+            still_missing.append(key)
+
+    if not still_missing:
+        _LAST_DEM_STATUS = {
+            "ok": True,
+            "level": "yellow",
+            "source": "Kayıtlı Uydu Rakımı (.geo_cache.json)",
+            "is_live": False,
+            "is_cached": True,
+            "synthetic_fallback": False,
+        }
+        return [float(local_cache[k]) for k in rounded_keys], True
+
+    # 3) Yedek 1: OpenTopoData (eudem25m / srtm30m)
+    backup_src_label = ""
+    backup1_ok = True
+    for start in range(0, len(still_missing), min(chunk_size, 90)):
+        chunk = tuple(still_missing[start : start + min(chunk_size, 90)])
+        try:
+            elevs, ds_label = _fetch_opentopodata_chunk(chunk, timeout=max(float(timeout), 7.5))
+            backup_src_label = ds_label
+            for key, val in zip(chunk, elevs):
+                fval = float(val)
+                local_cache[key] = fval
+                disk_elev_map[f"{key[0]:.5f},{key[1]:.5f}"] = {
+                    "elev": round(fval, 2),
+                    "src": ds_label,
+                    "ts": now_date,
+                }
+                disk_dirty = True
+        except Exception:
+            backup1_ok = False
+            break
+
+    # 4) Yedek 2: Open-Elevation API (Yedek 1 eksik bıraktıysa)
+    if not backup1_ok:
+        rem2 = [k for k in still_missing if k not in local_cache]
+        backup2_ok = True
+        for start in range(0, len(rem2), min(chunk_size, 90)):
+            chunk = tuple(rem2[start : start + min(chunk_size, 90)])
+            try:
+                elevs = _fetch_open_elevation_chunk(chunk, timeout=max(float(timeout), 8.0))
+                backup_src_label = "Open-Elevation API"
+                for key, val in zip(chunk, elevs):
+                    fval = float(val)
+                    local_cache[key] = fval
+                    disk_elev_map[f"{key[0]:.5f},{key[1]:.5f}"] = {
+                        "elev": round(fval, 2),
+                        "src": "Open-Elevation",
+                        "ts": now_date,
+                    }
+                    disk_dirty = True
+            except Exception:
+                backup2_ok = False
+                break
+        if not backup2_ok:
+            if disk_dirty:
+                _flush_geo_cache()
+            _LAST_DEM_STATUS = {
+                "ok": False,
+                "level": "red",
+                "source": "3 DEM kaynağı da erişilemedi (Sentetik Δh profili)",
+                "is_live": False,
+                "is_cached": False,
+                "synthetic_fallback": True,
+            }
             return None, False
 
+    if disk_dirty:
+        _flush_geo_cache()
+
+    _LAST_DEM_STATUS = {
+        "ok": True,
+        "level": "yellow" if used_disk else "green",
+        "source": f"{backup_src_label} + Önbellek" if used_disk else f"{backup_src_label} Gerçek Rakım",
+        "is_live": not used_disk,
+        "is_cached": used_disk,
+        "synthetic_fallback": False,
+    }
     return [float(local_cache[k]) for k in rounded_keys], True
 
 
@@ -506,8 +768,10 @@ def get_link_elevation_profile(
 ) -> dict[str, Any]:
     """
     İki nokta arasındaki hat boyunca 30 ara noktanın rakım kesitini döndürür.
-    İnternet/API yoksa veya manuel mod seçiliyse kullanıcı Δh sürgüsüne dayalı sentetik profil üretir.
+    3 DEM servisi + .geo_cache.json önbelleği de başarısız olursa veya manuel mod seçiliyse
+    kullanıcı Δh sürgüsüne dayalı sentetik profil üretir ve açık uyarı bayrağı döndürür.
     """
+    global _LAST_DEM_STATUS
     total_dist_m = haversine_distance_m(lat1, lon1, lat2, lon2)
     distances_m = np.linspace(0.0, total_dist_m, num_points)
     coords = sample_path_points(lat1, lon1, lat2, lon2, num_points=num_points)
@@ -517,17 +781,35 @@ def get_link_elevation_profile(
     if not offline_mode and total_dist_m > 0.5:
         elevations_list, api_ok = fetch_elevation_profile_batch(coords, cache=cache)
 
+    synthetic_fallback = False
+    warning_msg: str | None = None
     if api_ok and elevations_list is not None and len(elevations_list) == num_points:
         elevations_m = np.asarray(elevations_list, dtype=float)
-        source = "Open-Meteo Gerçek Rakım"
+        source = str(_LAST_DEM_STATUS.get("source") or "Open-Meteo Gerçek Rakım")
     else:
         frac = np.linspace(0.0, 1.0, num_points)
         undulation = 1.5 * np.sin(np.pi * frac) * (1.0 if manual_delta_h >= 0 else 0.5)
         elevations_m = base_elev_m + manual_delta_h * frac + undulation
         elevations_m[0] = base_elev_m
         elevations_m[-1] = base_elev_m + manual_delta_h
-        source = "Manuel / Çevrimdışı Kot Modu"
         api_ok = False
+        if offline_mode:
+            source = "Manuel / Çevrimdışı Kot Modu"
+            _LAST_DEM_STATUS = {
+                "ok": True,
+                "level": "yellow",
+                "source": source,
+                "is_live": False,
+                "is_cached": True,
+                "synthetic_fallback": False,
+            }
+        else:
+            source = "Sentetik Profil (3 DEM Kaynağı Erişilemedi)"
+            synthetic_fallback = True
+            warning_msg = (
+                "Open-Meteo, OpenTopoData ve Open-Elevation DEM servislerine ve yerel .geo_cache.json "
+                "önbelleğine erişilemedi. Geçici olarak sentetik Δh arazi profili kullanılıyor."
+            )
 
     delta_h_m = float(elevations_m[-1] - elevations_m[0])
     return {
@@ -538,13 +820,17 @@ def get_link_elevation_profile(
         "delta_h_m": delta_h_m,
         "api_ok": api_ok,
         "source": source,
+        "is_cached": bool(_LAST_DEM_STATUS.get("is_cached", False)),
+        "synthetic_fallback": synthetic_fallback,
+        "warning": warning_msg,
     }
 
 
 def _extract_element_geometry_local(
     elem: dict[str, Any], ref_lat: float, ref_lon: float
 ) -> Any | None:
-    """Overpass öğesini yerel metre düzleminde Shapely geometrisine çevirir."""
+    """Overpass öğesini (out center dahil) yerel metre düzleminde Shapely geometrisine çevirir."""
+    tags = elem.get("tags") or {}
     geom_pts = elem.get("geometry")
     if isinstance(geom_pts, list) and len(geom_pts) >= 2:
         pts_m = [latlon_to_local_m(float(p["lat"]), float(p["lon"]), ref_lat, ref_lon) for p in geom_pts]
@@ -561,11 +847,32 @@ def _extract_element_geometry_local(
     center = elem.get("center")
     if isinstance(center, dict) and "lat" in center and "lon" in center:
         xm, ym = latlon_to_local_m(float(center["lat"]), float(center["lon"]), ref_lat, ref_lon)
-        return Point(xm, ym).buffer(15.0)
+        if "landuse" in tags:
+            buf_m = 180.0
+        elif "waterway" in tags or tags.get("natural") in {"wood", "tree_row", "scrub"}:
+            buf_m = 45.0
+        else:
+            buf_m = 15.0
+        return Point(xm, ym).buffer(buf_m)
     if "lat" in elem and "lon" in elem:
         xm, ym = latlon_to_local_m(float(elem["lat"]), float(elem["lon"]), ref_lat, ref_lon)
         return Point(xm, ym).buffer(8.0)
     return None
+
+
+def _parse_building_levels(tags: dict[str, Any]) -> float | None:
+    """OSM building:levels etiketinden pozitif kat sayısını ayrıştırır."""
+    raw = tags.get("building:levels")
+    if raw is None:
+        return None
+    m = re.match(r"^\s*(\d+(?:[.,]\d+)?)", str(raw))
+    if not m:
+        return None
+    try:
+        lv = float(m.group(1).replace(",", "."))
+        return lv if 0.5 <= lv <= 45.0 else None
+    except ValueError:
+        return None
 
 
 @_cache_data(ttl=3600, show_spinner=False)
@@ -573,7 +880,7 @@ def _cached_clutter_overpass(
     gw_lat: float,
     gw_lon: float,
     nodes_key: tuple[tuple[float, float, bool], ...],
-    timeout: float = 9.0,
+    timeout: float = 19.0,
 ) -> dict[str, Any]:
     gateway = {"lat": gw_lat, "lon": gw_lon}
     nodes = [{"lat": la, "lon": lo, "is_relay": ir} for (la, lo, ir) in nodes_key]
@@ -586,7 +893,8 @@ def _cached_clutter_overpass(
     )
 
     bbox = f"{south:.5f},{west:.5f},{north:.5f},{east:.5f}"
-    overpass_ql = f"""[out:json][timeout:10];
+    ql_timeout = max(12, int(round(timeout)))
+    overpass_ql = f"""[out:json][timeout:{ql_timeout}];
 (
   way["building"]({bbox});
   relation["building"]({bbox});
@@ -598,7 +906,7 @@ out center 2500;
   way["natural"~"wood|tree_row|scrub"]({bbox});
   way["waterway"~"stream|river|canal|drain|ditch"]({bbox});
 );
-out bb 500;
+out center 600;
 node["natural"="tree"]({bbox});
 out 600;"""
 
@@ -666,6 +974,7 @@ out 600;"""
     commercial_hits = 0
     farm_hits = 0
     waterway_hits = 0
+    building_levels_samples: list[float] = []
 
     for elem in elements:
         tags = elem.get("tags", {})
@@ -681,6 +990,9 @@ out 600;"""
         lu = tags.get("landuse", "")
         if "building" in tags:
             bldg_hits += 1
+            lv = _parse_building_levels(tags)
+            if lv is not None:
+                building_levels_samples.append(lv)
         elif lu in {"residential", "commercial", "retail", "industrial"}:
             urban_lu_hits += 1
             if lu in {"commercial", "retail"}:
@@ -724,11 +1036,32 @@ out 600;"""
     )
     scope_short = f"Ev + {len(nodes)} tarla" if nodes else "Ev çevresi (600 m)"
 
+    high_bldg_density = bool(clutter_pct_step10 >= 60 or bldg_per_km2 >= 250.0)
+    avg_levels: float | None = (
+        round(float(np.mean(building_levels_samples)), 2) if building_levels_samples else None
+    )
+    # building:levels * 3.2 m ([3.0, 45.0] m): yalnızca yüksek bina yoğunluğunda veya Şehir Modunda kullanılır
+    est_bldg_height_m: float | None = None
+    if avg_levels is not None:
+        est_bldg_height_m = round(float(np.clip(avg_levels * 3.2, 3.0, 45.0)), 1)
+    elif high_bldg_density and bldg_hits > 0:
+        est_bldg_height_m = round(float(np.clip(3.0 * 3.2, 3.0, 45.0)), 1)
+
+    lvl_note = ""
+    if avg_levels is not None and est_bldg_height_m is not None:
+        lvl_note = f", ort. kat={avg_levels:.1f} (~{est_bldg_height_m:.1f} m)"
+
     return {
         "ok": True,
+        "is_cached": False,
+        "updated_at": datetime.datetime.now().strftime("%d.%m.%Y %H:%M"),
         "clutter_pct": clutter_pct_step10,
         "clutter_pct_exact": clutter_pct,
         "bldg_per_km2": round(bldg_per_km2, 1),
+        "high_building_density": high_bldg_density,
+        "avg_building_levels": avg_levels,
+        "tagged_levels_count": len(building_levels_samples),
+        "est_building_height_m": est_bldg_height_m,
         "zone_label": zone_tag,
         "n_exp": n_exp,
         "clutter_loss_db": clutter_loss_db,
@@ -746,21 +1079,32 @@ out 600;"""
         },
         "message": (
             f"Overpass ({used_endpoint}) analizi [{zone_tag} | Kapsam: {scope_short}, {area_km2:.2f} km²]: "
-            f"{bldg_hits} bina ({bldg_per_km2:.0f}/km²), {urban_lu_hits} yerleşim/ticari alan, "
+            f"{bldg_hits} bina ({bldg_per_km2:.0f}/km²{lvl_note}), {urban_lu_hits} yerleşim/ticari alan, "
             f"{tree_hits} ağaç/orman, {waterway_hits} dere/kanal, {farm_hits} tarım parseli "
             f"(Önerilen yoğunluk: %{clutter_pct_step10}, n={n_exp:.2f})."
         ),
     }
 
 
+def _overpass_cache_key(
+    gw_lat: float,
+    gw_lon: float,
+    nodes_key: tuple[tuple[float, float, bool], ...],
+) -> str:
+    nds_part = ";".join(f"{la:.4f},{lo:.4f},{int(ir)}" for la, lo, ir in nodes_key)
+    return f"{gw_lat:.4f},{gw_lon:.4f}|{nds_part}"
+
+
 def estimate_clutter_overpass(
     gateway: dict[str, Any],
     nodes: list[dict[str, Any]],
-    timeout: float = 9.0,
+    timeout: float = 19.0,
 ) -> dict[str, Any]:
     """
     Ev/Gateway + tüm aktif tarla düğümlerini kapsayan BBox, hat koridorları ve düğüm çevrelerinde
-    tek bir önbellekli Overpass API sorgusuyla bina, ağaç/orman, dere ve tarım yoğunluğunu kestirir.
+    hızlı out center + landuse + building:levels Overpass sorgusu çalıştırır; .geo_cache.json
+    disk önbelleğine kaydeder. Tüm sunucular başarısız olursa ve önbellek de yoksa SESSİZCE %20'ye
+    düşmez (clutter_pct=None ve açık uyarı döndürür).
     """
     bbox_info = compute_study_area_bbox(gateway, nodes)
     gw_lat = round(float(gateway["lat"]), 5)
@@ -769,13 +1113,31 @@ def estimate_clutter_overpass(
         (round(float(n["lat"]), 5), round(float(n["lon"]), 5), bool(n.get("is_relay", False)))
         for n in (nodes or [])
     )
+    ckey = _overpass_cache_key(gw_lat, gw_lon, nodes_key)
+    geo_disk = _get_geo_cache()
+
     try:
-        return _cached_clutter_overpass(gw_lat, gw_lon, nodes_key, timeout=float(timeout))
+        live_res = _cached_clutter_overpass(gw_lat, gw_lon, nodes_key, timeout=float(timeout))
+        geo_disk["overpass"][ckey] = dict(live_res)
+        _flush_geo_cache()
+        return live_res
     except Exception as exc:
+        cached_ov = geo_disk["overpass"].get(ckey)
+        if isinstance(cached_ov, dict) and cached_ov.get("ok") and cached_ov.get("clutter_pct") is not None:
+            out_cached = dict(cached_ov)
+            out_cached["is_cached"] = True
+            ts_txt = out_cached.get("updated_at", "kayıtlı")
+            out_cached["message"] = f"[Önbellek — {ts_txt}] {cached_ov.get('message', '')}"
+            return out_cached
+
         last_reason = str(exc) if isinstance(exc, _TransientApiError) else type(exc).__name__
         return {
             "ok": False,
+            "is_cached": False,
             "clutter_pct": None,
+            "avg_building_levels": None,
+            "est_building_height_m": None,
+            "high_building_density": False,
             "n_exp": None,
             "clutter_loss_db": None,
             "bbox": [bbox_info["south"], bbox_info["west"], bbox_info["north"], bbox_info["east"]],
@@ -785,10 +1147,36 @@ def estimate_clutter_overpass(
             "counts": {"tree": 0, "building": 0, "urban_landuse": 0, "farmland": 0, "waterway": 0},
             "endpoint": None,
             "message": (
-                f"Tüm Overpass OSM sunucuları zaman aşımına uğradı veya erişilemedi ({last_reason}). "
-                "Bina/engel yoğunluğu otomatik güncellenemedi; lütfen manuel sürgüyü kullanın veya tekrar deneyin."
+                f"Tüm Overpass OSM sunucuları yanıt veremedi ({last_reason}) ve bu saha için kayıtlı "
+                "önbellek bulunamadı. Yoğunluk otomatik olarak %20'ye düşürülmedi; lütfen aşağıdaki "
+                "'Tahmini Yoğunluk Rehberi'nden ortamınızı seçin veya manuel kaydırıcıyı ayarlayın."
             ),
         }
+
+
+def _fetch_single_ndvi_point(
+    iid: str,
+    slat: float,
+    slon: float,
+    timeout: float = 4.5,
+) -> tuple[str, tuple[float, float, int] | None]:
+    """Tek bir nokta için Planetary Computer Titiler B08/B04/SCL piksel değerlerini çeker."""
+    pkey = f"{iid}:{slat:.5f},{slon:.5f}"
+    try:
+        pr = requests.get(
+            f"https://planetarycomputer.microsoft.com/api/data/v1/item/point/{slon:.5f},{slat:.5f}",
+            params={"collection": "sentinel-2-l2a", "item": iid, "assets": ["B08", "B04", "SCL"]},
+            headers=DEFAULT_HEADERS,
+            timeout=timeout,
+        )
+        if not pr.ok:
+            return pkey, None
+        vals = pr.json().get("values", [])
+        if len(vals) >= 3:
+            return pkey, (float(vals[0]), float(vals[1]), int(round(float(vals[2]))))
+    except Exception:
+        pass
+    return pkey, None
 
 
 @_cache_data(ttl=3600, show_spinner=False)
@@ -797,13 +1185,11 @@ def _cached_sentinel2_imagery_and_ndvi(
     gw_lon: float,
     nodes_key: tuple[tuple[float, float], ...],
     ref_date_iso: str,
-    timeout: float = 6.0,
+    timeout: float = 7.0,
 ) -> dict[str, Any]:
     ref_date = datetime.date.fromisoformat(ref_date_iso)
     today = datetime.date.today()
     end_dt = min(ref_date, today)
-    start_15 = end_dt - datetime.timedelta(days=15)
-    start_45 = end_dt - datetime.timedelta(days=50)
 
     gateway = {"lat": gw_lat, "lon": gw_lon}
     nodes = [{"lat": la, "lon": lo} for (la, lo) in nodes_key]
@@ -812,56 +1198,54 @@ def _cached_sentinel2_imagery_and_ndvi(
 
     stac_url = "https://planetarycomputer.microsoft.com/api/stac/v1/search"
     chosen_item: dict[str, Any] | None = None
-    window_note = "Son 15 gün"
+    fallback_cloudy_item: dict[str, Any] | None = None
+    window_days = 15
+    window_note = "Son 15 gün (<%20 bulutlu)"
 
     try:
-        r15 = requests.post(
-            stac_url,
-            json={
-                "collections": ["sentinel-2-l2a"],
-                "bbox": stac_bbox,
-                "datetime": f"{start_15.isoformat()}T00:00:00Z/{end_dt.isoformat()}T23:59:59Z",
-                "limit": 6,
-                "sortby": [{"field": "properties.datetime", "direction": "desc"}],
-            },
-            headers=DEFAULT_HEADERS,
-            timeout=timeout,
-        )
-        r15.raise_for_status()
-        feats15 = r15.json().get("features", [])
-        clear15 = [f for f in feats15 if float(f.get("properties", {}).get("eo:cloud_cover", 100.0)) <= 45.0]
-        if clear15:
-            chosen_item = clear15[0]
-        else:
-            r45 = requests.post(
+        for w_days in (15, 30, 60, 90):
+            start_dt = end_dt - datetime.timedelta(days=w_days)
+            resp = requests.post(
                 stac_url,
                 json={
                     "collections": ["sentinel-2-l2a"],
                     "bbox": stac_bbox,
-                    "datetime": f"{start_45.isoformat()}T00:00:00Z/{end_dt.isoformat()}T23:59:59Z",
-                    "query": {"eo:cloud_cover": {"lt": 35}},
-                    "limit": 5,
+                    "datetime": f"{start_dt.isoformat()}T00:00:00Z/{end_dt.isoformat()}T23:59:59Z",
+                    "limit": 10,
                     "sortby": [{"field": "properties.datetime", "direction": "desc"}],
                 },
                 headers=DEFAULT_HEADERS,
                 timeout=timeout,
             )
-            r45.raise_for_status()
-            feats45 = r45.json().get("features", [])
-            if feats45:
-                chosen_item = feats45[0]
-                window_note = "Bulutsuz en güncel (son 50 gün)"
-            elif feats15:
-                chosen_item = feats15[0]
-                window_note = "Son 15 gün (kısmen bulutlu)"
+            resp.raise_for_status()
+            feats = resp.json().get("features", [])
+            if feats and fallback_cloudy_item is None:
+                fallback_cloudy_item = min(
+                    feats,
+                    key=lambda f: float(f.get("properties", {}).get("eo:cloud_cover", 100.0)),
+                )
+            clear_feats = [
+                f for f in feats if float(f.get("properties", {}).get("eo:cloud_cover", 100.0)) < 20.0
+            ]
+            if clear_feats:
+                chosen_item = clear_feats[0]
+                window_days = w_days
+                window_note = f"Son {w_days} gün (<%20 bulutlu)"
+                break
+
+        if chosen_item is None and fallback_cloudy_item is not None:
+            chosen_item = fallback_cloudy_item
+            window_days = 90
+            window_note = "Son 90 gün (en az bulutlu yedek sahne)"
     except Exception as exc:
         raise _TransientApiError(type(exc).__name__) from exc
 
     if chosen_item is None:
         return {
             "ok": False,
+            "is_cached": False,
             "scope_summary": bbox_info["scope_summary"],
-            "message": "Seçili bölgede son dönemde uygun Sentinel-2 L2A uydu sahnesi bulunamadı.",
+            "message": "Seçili bölgede son 90 günde uygun Sentinel-2 L2A uydu sahnesi bulunamadı.",
         }
 
     iid = str(chosen_item["id"])
@@ -873,9 +1257,11 @@ def _cached_sentinel2_imagery_and_ndvi(
 
     try:
         acq_date = datetime.date.fromisoformat(dt_str)
-        days_ago = (end_dt - acq_date).days
+        days_ago = max(0, (end_dt - acq_date).days)
+        acq_date_tr = acq_date.strftime("%d.%m.%Y")
     except Exception:
         days_ago = 0
+        acq_date_tr = dt_str
 
     visual_tile_url = (
         f"https://planetarycomputer.microsoft.com/api/data/v1/collections/sentinel-2-l2a/"
@@ -888,7 +1274,7 @@ def _cached_sentinel2_imagery_and_ndvi(
         f"&rescale=-0.1,0.8&colormap_name=rdylgn&asset_as_band=true"
     )
 
-    # Ev + tüm aktif tarla düğümleri ve hat orta noktaları için canlı B08, B04 ve SCL örnekle
+    # Ev + tüm aktif tarla düğümleri ve hat orta noktaları için paralel B08, B04 ve SCL örnekle
     raw_pts: list[tuple[float, float]] = [(gw_lat, gw_lon)]
     for la, lo in nodes_key:
         raw_pts.append((la, lo))
@@ -902,29 +1288,46 @@ def _cached_sentinel2_imagery_and_ndvi(
             seen_grid.add(gkey)
             sample_pts.append((la, lo))
 
+    geo_disk = _get_geo_cache()
+    ndvi_disk_map: dict[str, Any] = geo_disk["ndvi_points"]
+    point_results: dict[str, tuple[float, float, int]] = {}
+    to_fetch: list[tuple[float, float]] = []
+    for slat, slon in sample_pts:
+        pkey = f"{iid}:{slat:.5f},{slon:.5f}"
+        cached_pt = ndvi_disk_map.get(pkey)
+        if isinstance(cached_pt, list) and len(cached_pt) == 3:
+            point_results[pkey] = (float(cached_pt[0]), float(cached_pt[1]), int(cached_pt[2]))
+        else:
+            to_fetch.append((slat, slon))
+
+    if to_fetch:
+        disk_dirty = False
+        max_w = min(6, len(to_fetch))
+        with ThreadPoolExecutor(max_workers=max_w) as pool:
+            futs = [pool.submit(_fetch_single_ndvi_point, iid, slat, slon, 4.5) for slat, slon in to_fetch]
+            for fut in as_completed(futs):
+                pkey, pval = fut.result()
+                if pval is not None:
+                    point_results[pkey] = pval
+                    ndvi_disk_map[pkey] = [pval[0], pval[1], pval[2]]
+                    disk_dirty = True
+        if disk_dirty:
+            _flush_geo_cache()
+
     ndvi_vals: list[float] = []
     scl_codes: list[int] = []
     for slat, slon in sample_pts:
-        try:
-            pr = requests.get(
-                f"https://planetarycomputer.microsoft.com/api/data/v1/item/point/{slon:.5f},{slat:.5f}",
-                params={"collection": "sentinel-2-l2a", "item": iid, "assets": ["B08", "B04", "SCL"]},
-                headers=DEFAULT_HEADERS,
-                timeout=4.0,
-            )
-            if not pr.ok:
-                continue
-            vals = pr.json().get("values", [])
-            if len(vals) >= 3:
-                b08, b04, scl = float(vals[0]), float(vals[1]), int(round(float(vals[2])))
-                scl_codes.append(scl)
-                if scl not in {3, 8, 9, 10}:
-                    nir = max(0.0001, (b08 - boa_offset) / 10000.0)
-                    red = max(0.0001, (b04 - boa_offset) / 10000.0)
-                    ndvi = (nir - red) / max(nir + red, 1e-6)
-                    ndvi_vals.append(float(np.clip(ndvi, -1.0, 1.0)))
-        except Exception:
+        pkey = f"{iid}:{slat:.5f},{slon:.5f}"
+        pval = point_results.get(pkey)
+        if pval is None:
             continue
+        b08, b04, scl = pval
+        scl_codes.append(scl)
+        if scl not in {3, 8, 9, 10}:
+            nir = max(0.0001, (b08 - boa_offset) / 10000.0)
+            red = max(0.0001, (b04 - boa_offset) / 10000.0)
+            ndvi = (nir - red) / max(nir + red, 1e-6)
+            ndvi_vals.append(float(np.clip(ndvi, -1.0, 1.0)))
 
     mean_ndvi: float | None = round(float(np.mean(ndvi_vals)), 3) if ndvi_vals else None
     dominant_scl = max(set(scl_codes), key=scl_codes.count) if scl_codes else None
@@ -947,12 +1350,18 @@ def _cached_sentinel2_imagery_and_ndvi(
 
     ndvi_txt = f"{mean_ndvi:.2f}" if mean_ndvi is not None else "Bulutlu/Ölçülemedi"
     scope_short = f"Ev + {len(nodes_key)} tarla ({len(sample_pts)} örnek nokta)" if nodes_key else "Ev konumu"
+    cloud_desc = "bulutsuz" if cloud_pct < 20.0 else f"%{cloud_pct:.0f} bulutlu"
+    age_prefix = "Bugünkü" if days_ago == 0 else f"{days_ago} gün önceki"
     return {
         "ok": True,
+        "is_cached": False,
+        "updated_at": datetime.datetime.now().strftime("%d.%m.%Y %H:%M"),
         "item_id": iid,
         "date": dt_str,
+        "date_tr": acq_date_tr,
         "days_ago": days_ago,
         "cloud_pct": round(cloud_pct, 1),
+        "window_days": window_days,
         "window_note": window_note,
         "mean_ndvi": mean_ndvi,
         "scl_code": dominant_scl,
@@ -964,7 +1373,8 @@ def _cached_sentinel2_imagery_and_ndvi(
         "sampled_points_count": len(sample_pts),
         "scope_summary": bbox_info["scope_summary"],
         "message": (
-            f"Sentinel-2 ({dt_str}, {days_ago} gün önce, bulut %{cloud_pct:.0f} | Kapsam: {scope_short}): "
+            f"{age_prefix} {cloud_desc} Sentinel-2 NDVI — {acq_date_tr} "
+            f"(bulut %{cloud_pct:.1f}, pencere: {window_days} gün | Kapsam: {scope_short}): "
             f"Ort. NDVI = {ndvi_txt} | Yüzey: {scl_label}."
         ),
     }
@@ -974,11 +1384,12 @@ def fetch_recent_sentinel2_imagery_and_ndvi(
     gateway: dict[str, Any],
     nodes: list[dict[str, Any]] | None = None,
     target_date: datetime.date | None = None,
-    timeout: float = 6.0,
+    timeout: float = 7.0,
 ) -> dict[str, Any]:
     """
-    Microsoft Planetary Computer STAC + Titiler API üzerinden Ev + tüm aktif tarla BBox'ını kapsayan
-    güncel Sentinel-2 L2A uydu katmanını ve tüm düğümlerin canlı NDVI yoğunluğunu önbellekli çeker.
+    Microsoft Planetary Computer STAC + Titiler API üzerinden <%20 bulutlu en güncel Sentinel-2 L2A
+    sahnesini (15 -> 30 -> 60 -> 90 gün genişleyen pencereyle) ve paralel ThreadPoolExecutor ile
+    düğüm NDVI değerlerini önbellekli çeker.
     """
     ref_date = target_date or datetime.date.today()
     bbox_info = compute_study_area_bbox(gateway, nodes)
@@ -988,14 +1399,27 @@ def fetch_recent_sentinel2_imagery_and_ndvi(
         (round(float(n["lat"]), 5), round(float(n["lon"]), 5))
         for n in (nodes or [])
     )
+    s2_ckey = f"{gw_lat:.4f},{gw_lon:.4f}|{ref_date.isoformat()}|{len(nodes_key)}"
+    geo_disk = _get_geo_cache()
     try:
-        return _cached_sentinel2_imagery_and_ndvi(
+        live_s2 = _cached_sentinel2_imagery_and_ndvi(
             gw_lat, gw_lon, nodes_key, ref_date.isoformat(), timeout=float(timeout)
         )
+        if live_s2.get("ok"):
+            geo_disk["sentinel2"][s2_ckey] = dict(live_s2)
+            _flush_geo_cache()
+        return live_s2
     except Exception as exc:
+        cached_s2 = geo_disk["sentinel2"].get(s2_ckey)
+        if isinstance(cached_s2, dict) and cached_s2.get("ok"):
+            out_s2 = dict(cached_s2)
+            out_s2["is_cached"] = True
+            out_s2["message"] = f"[Önbellek] {cached_s2.get('message', '')}"
+            return out_s2
         err_name = str(exc) if isinstance(exc, _TransientApiError) else type(exc).__name__
         return {
             "ok": False,
+            "is_cached": False,
             "scope_summary": bbox_info["scope_summary"],
             "message": f"Sentinel-2 uydu servisine erişilemedi ({err_name}); takvim/manuel mod aktif.",
         }
@@ -1100,7 +1524,12 @@ def estimate_daily_crop_and_season(
     prof = CROP_PROFILES_TR.get(resolved_code, CROP_PROFILES_TR["AYCICEGI"])
     crop_name = prof["name"]
 
-    if prof.get("bare"):
+    if prof.get("urban"):
+        crop_height_m = 0.0
+        stage_tr = f"Şehir / Yapılaşmış Kentsel Doku ({season_tr})"
+        sow_txt = prof["sowing_window"]
+        harv_txt = prof["harvest_window"]
+    elif prof.get("bare"):
         crop_height_m = 0.0
         stage_tr = f"Boş Tarla / Nadas ({season_tr})"
         sow_txt = "Ekim yok"
@@ -1170,21 +1599,34 @@ def estimate_daily_crop_and_season(
 
     crop_height_m = round(float(np.clip(crop_height_m, 0.0, 2.5)), 2)
 
-    # Taban engel yoğunluğu: Overpass sabit arazi varsa ondan başla, yoksa 15%
+    # Taban engel yoğunluğu: Overpass sabit arazi varsa ondan başla; Overpass başarısızsa
+    # sessizce %20'ye düşmemek için overpass_failed bayrağını da işaretle.
     has_overpass = bool(overpass_info and overpass_info.get("ok") and overpass_info.get("clutter_pct") is not None)
-    base_clutter = float(overpass_info["clutter_pct"]) if has_overpass else 15.0
+    overpass_failed = bool(overpass_info is not None and not overpass_info.get("ok"))
+    if prof.get("urban"):
+        base_clutter = max(float(overpass_info["clutter_pct"]), 50.0) if has_overpass else 65.0
+    else:
+        base_clutter = float(overpass_info["clutter_pct"]) if has_overpass else 15.0
     crop_clutter_add = (crop_height_m / 2.5) * 35.0
     if prof.get("perennial"):
         base_clutter = max(base_clutter, 40.0)
 
     combined = base_clutter + crop_clutter_add
-    if sentinel_info and sentinel_info.get("ok") and sentinel_info.get("sat_clutter_pct") is not None:
+    if sentinel_info and sentinel_info.get("ok") and sentinel_info.get("sat_clutter_pct") is not None and not prof.get("urban"):
         sat_c = float(sentinel_info["sat_clutter_pct"])
         # Canlı uydu NDVI yalnızca bitki örtüsünü yansıtır; şehir içi beton/bina yoğunluğunu aşağı çekmesin
         blended = 0.55 * sat_c + 0.45 * combined
         combined = max(base_clutter, blended) if has_overpass else blended
 
-    rec_clutter_pct = int(max(0, min(100, round(combined / 10.0) * 10)))
+    rec_clutter_pct = int(max(0, min(100, round(combined / 5.0) * 5 if prof.get("urban") else round(combined / 10.0) * 10)))
+
+    # Ortalama bina boyu tahmini: yalnızca Şehir Modu veya yüksek bina yoğunluğunda önerilir
+    est_bldg_h = 0.0
+    if overpass_info and overpass_info.get("ok") and overpass_info.get("est_building_height_m"):
+        if prof.get("urban") or overpass_info.get("high_building_density"):
+            est_bldg_h = float(overpass_info["est_building_height_m"])
+    elif prof.get("urban"):
+        est_bldg_h = 9.6
 
     return {
         "date_str": dt.isoformat(),
@@ -1192,11 +1634,14 @@ def estimate_daily_crop_and_season(
         "region_name": region["region_name"],
         "crop_code": resolved_code,
         "crop_name": crop_name,
+        "is_urban": bool(prof.get("urban", False)),
         "sowing_est": sow_txt,
         "harvest_est": harv_txt,
         "stage_tr": stage_tr,
         "crop_height_m": crop_height_m,
         "recommended_clutter_pct": rec_clutter_pct,
+        "overpass_failed": overpass_failed,
+        "est_building_height_m": est_bldg_h,
     }
 
 
@@ -1369,6 +1814,7 @@ def get_cached_fx_info() -> dict[str, Any]:
                     "updated_at": data.get("updated_at", "Kayıtlı"),
                     "source": "Kayıtlı Kur (.fx_cache.json)",
                     "is_live": False,
+                    "is_cached": True,
                 }
         except Exception:
             pass
@@ -1378,6 +1824,7 @@ def get_cached_fx_info() -> dict[str, Any]:
         "updated_at": "Baz Piyasa Kuru",
         "source": "Sabit Baz",
         "is_live": False,
+        "is_cached": True,
     }
 
 
@@ -1413,15 +1860,18 @@ def fetch_usd_try_rate(timeout: float = 5.0) -> dict[str, Any]:
             "updated_at": now_str,
             "source": "Canlı Kur (open.er-api.com)",
             "is_live": True,
+            "is_cached": False,
         }
     except Exception as exc:
         cached = get_cached_fx_info()
+        has_file_cache = FX_CACHE_FILE.exists()
         return {
             "ok": False,
             "rate": cached["rate"],
             "updated_at": cached["updated_at"],
             "source": f"Son Kayıtlı Kur (Çevrimdışı: {type(exc).__name__})",
             "is_live": False,
+            "is_cached": has_file_cache,
         }
 
 
@@ -1440,6 +1890,9 @@ def _cached_live_weather(lat_r: float, lon_r: float, timeout: float = 5.0) -> di
     cur = resp.json()["current"]
     return {
         "ok": True,
+        "is_live": True,
+        "is_cached": False,
+        "updated_at": datetime.datetime.now().strftime("%d.%m.%Y %H:%M"),
         "temp_c": float(cur["temperature_2m"]),
         "rh_pct": float(cur["relative_humidity_2m"]),
         "pressure_hpa": float(cur["surface_pressure"]),
@@ -1450,8 +1903,28 @@ def _cached_live_weather(lat_r: float, lon_r: float, timeout: float = 5.0) -> di
 
 
 def fetch_live_weather(lat: float, lon: float, timeout: float = 5.0) -> dict[str, Any]:
-    """Open-Meteo (anahtarsız) anlık hava durumu; hata/çevrimdışı ise standart atmosfer değerleri."""
+    """Open-Meteo (anahtarsız) anlık hava durumu; hata/çevrimdışı ise önbellek veya standart atmosfer."""
+    lat_r, lon_r = round(float(lat), 4), round(float(lon), 4)
+    wkey = f"{lat_r:.3f},{lon_r:.3f}"
+    geo_disk = _get_geo_cache()
     try:
-        return _cached_live_weather(round(float(lat), 4), round(float(lon), 4), timeout=float(timeout))
+        live_wx = _cached_live_weather(lat_r, lon_r, timeout=float(timeout))
+        geo_disk["weather"][wkey] = dict(live_wx)
+        _flush_geo_cache()
+        return live_wx
     except Exception:
-        return {"ok": False, **STD_WEATHER, "source": "Standart atmosfer (çevrimdışı varsayılan)"}
+        cached_wx = geo_disk["weather"].get(wkey)
+        if isinstance(cached_wx, dict) and "temp_c" in cached_wx:
+            out_wx = dict(cached_wx)
+            out_wx["ok"] = True
+            out_wx["is_live"] = False
+            out_wx["is_cached"] = True
+            out_wx["source"] = f"Open-Meteo (önbellek: {cached_wx.get('updated_at', 'kayıtlı')})"
+            return out_wx
+        return {
+            "ok": False,
+            "is_live": False,
+            "is_cached": False,
+            **STD_WEATHER,
+            "source": "Standart atmosfer (çevrimdışı varsayılan)",
+        }

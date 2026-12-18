@@ -30,6 +30,7 @@ from rf_engine import (
     SF_TABLE,
     clutter_to_rf_params,
     compute_crop_weissberger_loss_db,
+    compute_urban_building_loss_db,
 )
 
 N_ANGLES = 36
@@ -66,6 +67,8 @@ def _compute_radial_coverage_impl(
     offline_mode: bool,
     max_dist_m: float,
     elevation_cache: dict | None = None,
+    building_h: float = 0.0,
+    sens_offset_db: float = 0.0,
 ) -> tuple[dict[str, Any], bool]:
     global _API_FAIL_UNTIL
     rmax = float(max(500.0, max_dist_m))
@@ -108,13 +111,14 @@ def _compute_radial_coverage_impl(
                 z_tx = z0 + h_tx_m
                 z_rx = e_prof[k] + h_rx_m
                 los = z_tx + (z_rx - z_tx) * d1 / d
-                clear = los - (e_prof[1:k] + bulge)
+                clear = los - (e_prof[1:k] + bulge + max(0.0, building_h))
                 r_f1 = np.sqrt(LAMBDA_M * d1 * d2 / d)
                 loss_diff = _knife_edge_loss_db(float(np.max(-math.sqrt(2.0) * clear / np.maximum(r_f1, 1e-6))))
             crop = compute_crop_weissberger_loss_db(d, crop_h, h_tx_m, h_rx_m)
-            rssi[a, k] = eirp_dbm + g_rx_dbi - (fixed + 10.0 * n_exp * math.log10(d) + crop + loss_diff)
+            bldg = compute_urban_building_loss_db(d, building_h, h_tx_m, h_rx_m)
+            rssi[a, k] = eirp_dbm + g_rx_dbi - (fixed + 10.0 * n_exp * math.log10(d) + crop + bldg + loss_diff)
 
-    sens12 = SF_TABLE[12]["sens_dbm"]
+    sens12 = SF_TABLE[12]["sens_dbm"] + sens_offset_db
     cov = {
         "lat": lat,
         "lon": lon,
@@ -140,10 +144,13 @@ def _cached_radial_coverage(
     extra: float,
     offline_mode: bool,
     max_dist_m: float,
+    building_h: float = 0.0,
+    sens_offset_db: float = 0.0,
 ) -> dict[str, Any]:
     cov, cacheable = _compute_radial_coverage_impl(
         lat, lon, h_tx_m, h_rx_m, eirp_dbm, g_rx_dbi,
         clutter_pct, crop_h, extra, offline_mode, max_dist_m, None,
+        building_h=building_h, sens_offset_db=sens_offset_db,
     )
     if not cacheable:
         raise _CoverageFallbackError(cov)
@@ -164,8 +171,11 @@ def compute_radial_coverage(
     """36 açı x 12 halka = 432 noktada RSSI/Link Marjı hesaplar (parametre bazlı önbellekli)."""
     clutter_pct = float(params.get("clutter_pct", 20.0))
     crop_h = float(params.get("crop_height_m", 0.0))
+    building_h = float(params.get("building_height_m", 0.0))
     extra = float(params.get("weather_extra_loss_db", 0.0))
     offline_mode = bool(params.get("offline_mode", False))
+    mod_meta = MODULE_PROFILES.get(str(params.get("module_key", "E32_14DBM")), MODULE_PROFILES["E32_14DBM"])
+    sens_offset = float(mod_meta.get("sens_offset_db", 0.0))
     try:
         return _cached_radial_coverage(
             round(float(lat), 5),
@@ -179,6 +189,8 @@ def compute_radial_coverage(
             round(extra, 3),
             offline_mode,
             round(float(max_dist_m), 1),
+            round(building_h, 2),
+            round(sens_offset, 2),
         )
     except _CoverageFallbackError as fb:
         if elevation_cache:
@@ -186,6 +198,7 @@ def compute_radial_coverage(
                 float(lat), float(lon), float(h_tx_m), float(h_rx_m),
                 float(eirp_dbm), float(g_rx_dbi), clutter_pct, crop_h,
                 extra, offline_mode, float(max_dist_m), elevation_cache,
+                building_h=building_h, sens_offset_db=sens_offset,
             )
             return cov
         return fb.result

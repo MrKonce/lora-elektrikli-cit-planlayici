@@ -38,32 +38,43 @@ from profile_manager import (
     save_profile,
 )
 from geo_services import (
+    CLUTTER_GUIDE_PRESETS_TR,
     CROP_PROFILES_TR,
     build_random_scenario,
     build_reference_scenario,
     compute_study_area_bbox,
     destination_point,
     estimate_clutter_overpass,
-    fetch_live_weather,
     estimate_daily_crop_and_season,
+    fetch_live_weather,
     fetch_recent_sentinel2_imagery_and_ndvi,
     fetch_usd_try_rate,
     get_cached_fx_info,
+    get_last_dem_status,
     haversine_distance_m,
     parse_parcel_file,
     search_location_nominatim,
 )
 from rf_engine import (
     CABLE_MISC_LOSS_DB,
+    GW_ANTENNA_OPTIONS,
     LAMBDA_M,
+    MAX_ANTENNA_HEIGHT_M,
     MODULE_PROFILES,
+    MONTE_CARLO_OPTIONS,
+    NODE_ANTENNA_OPTIONS,
+    SHADOWING_SIGMA_OPTIONS,
+    TARGET_MARGIN_OPTIONS,
     build_hop_decision_summaries,
+    build_sample_validation_csv,
     calculate_daily_energy,
     calculate_ns_itu_p453,
-    compute_wet_foliage_loss_db,
     calculate_toa_ms,
+    check_etsi_compliance,
     classify_lora_link_status,
     clutter_to_rf_params,
+    compute_wet_foliage_loss_db,
+    evaluate_field_validation_csv,
     evaluate_network,
     generate_recommendations_and_bom,
     get_node_g_dbi,
@@ -116,6 +127,46 @@ st.markdown(
         line-height: 1.45;
         margin-bottom: 8px;
     }
+    .health-strip {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: #FFFFFF;
+        border: 1px solid #E2E8F0;
+        border-radius: 999px;
+        padding: 3px 9px;
+        font-size: 0.74rem;
+    }
+    .health-dot {
+        display: inline-block;
+        width: 10px;
+        height: 10px;
+        border-radius: 50%;
+        cursor: help;
+        box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.12);
+    }
+    .etsi-badge-yellow {
+        background: #FEFCE8;
+        border: 1px solid #FACC15;
+        border-left: 4px solid #CA8A04;
+        color: #713F12;
+        border-radius: 7px;
+        padding: 8px 10px;
+        font-size: 0.79rem;
+        line-height: 1.38;
+        margin: 6px 0 8px 0;
+    }
+    .etsi-badge-red {
+        background: #FEF2F2;
+        border: 1px solid #FCA5A5;
+        border-left: 4px solid #DC2626;
+        color: #7F1D1D;
+        border-radius: 7px;
+        padding: 8px 10px;
+        font-size: 0.79rem;
+        line-height: 1.38;
+        margin: 6px 0 8px 0;
+    }
 </style>
 """,
     unsafe_allow_html=True,
@@ -164,6 +215,18 @@ _SEASON_OPTS = (
     "Yaz Tepe Boy (2 m Mısır / Ayçiçeği)",
     "Özel Manuel Ayar",
 )
+_GW_GAIN_OPTS = tuple(GW_ANTENNA_OPTIONS.keys())
+_NODE_GAIN_OPTS = tuple(NODE_ANTENNA_OPTIONS.keys())
+_PACKET_INTERVAL_OPTS: dict[float, str] = {
+    0.5: "30 sn (0.5 dk — Yoğun Test)",
+    1.0: "1 dk",
+    2.0: "2 dk",
+    5.0: "5 dk",
+    10.0: "10 dk",
+    15.0: "15 dk",
+    30.0: "30 dk",
+    60.0: "60 dk (1 Saat — Makale)",
+}
 
 
 def _clear_node_widget_keys() -> None:
@@ -183,7 +246,7 @@ def _normalize_node_dict(
     nid = int(raw_node.get("id", fallback_id))
     h_val = round(get_node_h_m(raw_node, default_h_node_m), 1)
     g_raw = int(round(get_node_g_dbi(raw_node, float(default_g_node_dbi))))
-    g_val = g_raw if g_raw in (2, 3, 5) else (default_g_node_dbi if default_g_node_dbi in (2, 3, 5) else 2)
+    g_val = g_raw if g_raw in _NODE_GAIN_OPTS else (default_g_node_dbi if default_g_node_dbi in _NODE_GAIN_OPTS else 2)
     return {
         "id": nid,
         "name": str(raw_node.get("name", f"Tarla {nid}")).strip() or f"Tarla {nid}",
@@ -203,7 +266,7 @@ def _seed_node_widget_keys(nodes: list[dict[str, Any]]) -> None:
         st.session_state[f"rel_{nid}"] = bool(nd.get("is_relay", False))
         st.session_state[f"hnode_{nid}"] = float(get_node_h_m(nd, 2.5))
         g_nd = int(round(get_node_g_dbi(nd, 2.0)))
-        st.session_state[f"gnode_{nid}"] = g_nd if g_nd in (2, 3, 5) else 2
+        st.session_state[f"gnode_{nid}"] = g_nd if g_nd in _NODE_GAIN_OPTS else 2
 
 
 def _sync_nodes_from_widgets() -> None:
@@ -219,19 +282,19 @@ def _sync_nodes_from_widgets() -> None:
         if f"rel_{nid}" in st.session_state:
             nd["is_relay"] = bool(st.session_state[f"rel_{nid}"])
         if f"hnode_{nid}" in st.session_state:
-            nd["h_node_m"] = round(float(np.clip(float(st.session_state[f"hnode_{nid}"]), 0.5, 15.0)), 1)
+            nd["h_node_m"] = round(float(np.clip(float(st.session_state[f"hnode_{nid}"]), 0.5, MAX_ANTENNA_HEIGHT_M)), 1)
         else:
             nd["h_node_m"] = get_node_h_m(nd, default_h)
         if f"gnode_{nid}" in st.session_state:
             gv = int(round(float(st.session_state[f"gnode_{nid}"])))
-            nd["g_node_dbi"] = gv if gv in (2, 3, 5) else default_g
+            nd["g_node_dbi"] = gv if gv in _NODE_GAIN_OPTS else default_g
         else:
             nd["g_node_dbi"] = int(round(get_node_g_dbi(nd, float(default_g))))
 
 
 def _on_apply_default_antenna_to_all_nodes() -> None:
     """Varsayılan tarla anten yüksekliği ve kazancını mevcut tüm düğümlere uygular."""
-    target_h = round(float(np.clip(float(st.session_state.get("w_h_node_m", 2.5)), 0.5, 15.0)), 1)
+    target_h = round(float(np.clip(float(st.session_state.get("w_h_node_m", 2.5)), 0.5, MAX_ANTENNA_HEIGHT_M)), 1)
     target_g = int(st.session_state.get("w_g_node_dbi", 2))
     for nd in st.session_state.get("nodes", []):
         nd["h_node_m"] = target_h
@@ -251,13 +314,13 @@ def _on_delete_node_click(node_id: int) -> None:
 def _apply_profile_to_state(prof: dict[str, Any]) -> None:
     """Seçilen JSON saha profilini tüm session_state ve widget anahtarlarına geriye dönük uyumlu uygular."""
     gw = prof.get("gateway") or {"name": "Ana Ev / Ağ Geçidi", "lat": 41.2150, "lon": 27.5150}
-    prof_h_gw = float(np.clip(float(prof.get("h_gw_m", 7.0)), 2.0, 15.0))
+    prof_h_gw = float(np.clip(float(prof.get("h_gw_m", 7.0)), 2.0, MAX_ANTENNA_HEIGHT_M))
     g_gw = int(round(float(prof.get("g_gw_dbi", 3))))
-    prof_g_gw = g_gw if g_gw in (3, 5, 8) else 3
+    prof_g_gw = g_gw if g_gw in _GW_GAIN_OPTS else 3
 
-    prof_h_node = float(np.clip(float(prof.get("h_node_m", 2.5)), 0.5, 15.0))
+    prof_h_node = float(np.clip(float(prof.get("h_node_m", 2.5)), 0.5, MAX_ANTENNA_HEIGHT_M))
     g_nd = int(round(float(prof.get("g_node_dbi", 2))))
-    prof_g_node = g_nd if g_nd in (2, 3, 5) else 2
+    prof_g_node = g_nd if g_nd in _NODE_GAIN_OPTS else 2
 
     raw_nodes = prof.get("nodes") or []
     nodes = [
@@ -330,17 +393,33 @@ def _apply_profile_to_state(prof: dict[str, Any]) -> None:
     st.session_state.w_analysis_date = adate
     st.session_state.analysis_date_manual_override = manual_date_flag
 
-    clutter_val = int(max(0, min(100, round(float(prof.get("clutter_pct", 20)) / 10.0) * 10)))
+    clutter_val = int(max(0, min(100, round(float(prof.get("clutter_pct", 20)) / 5.0) * 5)))
     st.session_state.clutter_pct = clutter_val
     st.session_state.w_clutter_pct = clutter_val
     st.session_state.w_crop_height_m = float(max(0.0, min(2.5, float(prof.get("crop_height_m", 0.0)))))
+    is_urban_prof = st.session_state.w_crop_code == "SEHIR"
+    raw_bh = float(prof.get("building_height_m", 9.6 if is_urban_prof else 0.0))
+    st.session_state.w_building_height_m = float(np.clip(raw_bh, 0.0, 45.0))
     if st.session_state.w_season_mode == "Takvim & Uydu Otomatik (Güncel)" and "crop_height_m" not in prof:
         _sync_auto_phenology_for_date(adate)
+
+    sigma_raw = float(prof.get("shadowing_sigma_db", 4.0))
+    st.session_state.w_shadowing_sigma_db = sigma_raw if sigma_raw in SHADOWING_SIGMA_OPTIONS else 4.0
+    mc_raw = int(prof.get("mc_trials", 1000))
+    st.session_state.w_mc_trials = mc_raw if mc_raw in MONTE_CARLO_OPTIONS else 1000
+    tm_raw = float(prof.get("target_margin_db", 10.0))
+    st.session_state.w_target_margin_db = tm_raw if tm_raw in TARGET_MARGIN_OPTIONS else 10.0
+    pi_raw = float(prof.get("packet_interval_min", 60.0))
+    st.session_state.w_packet_interval_min = pi_raw if pi_raw in _PACKET_INTERVAL_OPTS else 60.0
+    aa_raw = int(prof.get("alarm_attempts", 1))
+    st.session_state.w_alarm_attempts = aa_raw if aa_raw in (1, 2, 3) else 1
 
     st.session_state.w_offline_mode = bool(prof.get("offline_mode", False))
     st.session_state.w_manual_delta_h = float(prof.get("manual_delta_h", 0.0))
     st.session_state.w_use_weather = bool(prof.get("use_weather", True))
     st.session_state.w_failover_mode = bool(prof.get("failover_mode", False))
+    st.session_state.p2p_mode = bool(prof.get("p2p_mode", False))
+    st.session_state.blank_awaiting_home = False
     st.session_state.parcel_data = prof.get("parcel_data")
     st.session_state.overpass_info = None
     st.session_state.sentinel_info = None
@@ -380,10 +459,17 @@ def _collect_state_to_profile(name: str, description: str = "") -> dict[str, Any
         "analysis_date_manual_override": bool(st.session_state.get("analysis_date_manual_override", False)),
         "clutter_pct": int(st.session_state.get("w_clutter_pct", st.session_state.get("clutter_pct", 20))),
         "crop_height_m": float(st.session_state.get("w_crop_height_m", 0.0)),
+        "building_height_m": float(st.session_state.get("w_building_height_m", 0.0)),
+        "shadowing_sigma_db": float(st.session_state.get("w_shadowing_sigma_db", 4.0)),
+        "mc_trials": int(st.session_state.get("w_mc_trials", 1000)),
+        "target_margin_db": float(st.session_state.get("w_target_margin_db", 10.0)),
+        "packet_interval_min": float(st.session_state.get("w_packet_interval_min", 60.0)),
+        "alarm_attempts": int(st.session_state.get("w_alarm_attempts", 1)),
         "offline_mode": bool(st.session_state.get("w_offline_mode", False)),
         "manual_delta_h": float(st.session_state.get("w_manual_delta_h", 0.0)),
         "use_weather": bool(st.session_state.get("w_use_weather", True)),
         "failover_mode": bool(st.session_state.get("w_failover_mode", False)),
+        "p2p_mode": bool(st.session_state.get("p2p_mode", False)),
         "parcel_data": st.session_state.get("parcel_data"),
         "map_center": list(
             st.session_state.get("map_center", [st.session_state.gateway["lat"], st.session_state.gateway["lon"]])
@@ -398,20 +484,24 @@ def _collect_state_to_profile(name: str, description: str = "") -> dict[str, Any
 
 
 def _sync_auto_phenology_for_date(target_date: datetime.date) -> None:
-    """Otomatik takvim modunda seçili tarihe göre önerilen yoğunluk ve ürün boyunu günceller."""
+    """Otomatik takvim modunda seçili tarihe göre önerilen yoğunluk ve ürün boyunu günceller (Overpass çöktüyse %20'ye zorlamaz)."""
     gw = st.session_state.get("gateway") or {"lat": 41.2150, "lon": 27.5150}
+    ov_info = st.session_state.get("overpass_info")
     pheno_now = estimate_daily_crop_and_season(
         gw["lat"],
         gw["lon"],
         target_date=target_date,
         crop_code=st.session_state.get("w_crop_code", "AYCICEGI"),
         sentinel_info=st.session_state.get("sentinel_info"),
-        overpass_info=st.session_state.get("overpass_info"),
+        overpass_info=ov_info,
     )
-    rec_clutter = int(pheno_now["recommended_clutter_pct"])
-    st.session_state.clutter_pct = rec_clutter
-    st.session_state.w_clutter_pct = rec_clutter
+    if not pheno_now.get("overpass_failed"):
+        rec_clutter = int(pheno_now["recommended_clutter_pct"])
+        st.session_state.clutter_pct = rec_clutter
+        st.session_state.w_clutter_pct = rec_clutter
     st.session_state.w_crop_height_m = float(pheno_now["crop_height_m"])
+    if st.session_state.get("w_crop_code") == "SEHIR" and pheno_now.get("est_building_height_m", 0.0) > 0:
+        st.session_state.w_building_height_m = float(pheno_now["est_building_height_m"])
 
 
 def _on_today_btn_click() -> None:
@@ -435,13 +525,38 @@ def _on_analysis_date_change() -> None:
 
 
 def _on_crop_code_change() -> None:
-    """Mahsül değiştiğinde otomatik moddaysa mevcut analiz tarihini bozmadan ürün boyu/yoğunluğu günceller."""
+    """Mahsül / Şehir modu değiştiğinde ürün boyu, bina boyu ve gölgeleme ayarlarını senkronize eder."""
+    picked_crop = st.session_state.get("w_crop_code", "AYCICEGI")
+    if picked_crop == "SEHIR":
+        st.session_state.w_crop_height_m = 0.0
+        ov = st.session_state.get("overpass_info")
+        est_bh = float(ov["est_building_height_m"]) if (ov and ov.get("ok") and ov.get("est_building_height_m")) else 9.6
+        if float(st.session_state.get("w_building_height_m", 0.0)) <= 0.1:
+            st.session_state.w_building_height_m = est_bh
+        if float(st.session_state.get("w_shadowing_sigma_db", 4.0)) <= 4.0:
+            st.session_state.w_shadowing_sigma_db = 8.0
+    else:
+        st.session_state.w_building_height_m = 0.0
     if st.session_state.get("w_season_mode") == "Takvim & Uydu Otomatik (Güncel)":
         cur_dt = st.session_state.get("w_analysis_date")
         if not isinstance(cur_dt, datetime.date):
             cur_dt = datetime.date.today()
             st.session_state.w_analysis_date = cur_dt
         _sync_auto_phenology_for_date(cur_dt)
+
+
+def _on_clutter_guide_select() -> None:
+    """Tahmini Yoğunluk Rehberi seçildiğinde manuel yoğunluk kaydırıcısını anında günceller."""
+    label = st.session_state.get("w_clutter_guide_pick", "")
+    preset_map = dict(CLUTTER_GUIDE_PRESETS_TR)
+    picked_val = preset_map.get(label)
+    if picked_val is not None:
+        st.session_state.w_clutter_pct = int(picked_val)
+        st.session_state.clutter_pct = int(picked_val)
+        if st.session_state.get("w_season_mode") != "Özel Manuel Ayar":
+            st.session_state.w_season_mode = "Özel Manuel Ayar"
+            st.session_state.last_season_mode = "Özel Manuel Ayar"
+        st.session_state.w_clutter_guide_pick = CLUTTER_GUIDE_PRESETS_TR[0][0]
 
 
 def _on_season_mode_change() -> None:
@@ -500,15 +615,47 @@ def _execute_profile_action(action_type: str, target_name: str = "") -> None:
         if not clean_new:
             st.session_state.profile_feedback = ("warning", "Lütfen yeni profil için bir ad girin.")
             return
-        prof_payload = _collect_state_to_profile(
-            clean_new,
-            description="Kullanıcı tarafından oluşturulan saha profili.",
-        )
+        gw_lat = float((st.session_state.get("gateway") or {}).get("lat", 41.2150))
+        gw_lon = float((st.session_state.get("gateway") or {}).get("lon", 27.5150))
+        prof_payload = {
+            "name": clean_new,
+            "description": "Kullanıcı tarafından oluşturulan boş saha profili.",
+            "gateway": {"name": "Ana Ev / Ağ Geçidi", "lat": gw_lat, "lon": gw_lon},
+            "nodes": [],
+            "module_key": "E32_14DBM",
+            "h_gw_m": 7.0,
+            "g_gw_dbi": 3,
+            "h_node_m": 2.5,
+            "g_node_dbi": 2,
+            "crop_code": "AYCICEGI",
+            "season_mode": "Takvim & Uydu Otomatik (Güncel)",
+            "analysis_date": datetime.date.today().isoformat(),
+            "analysis_date_manual_override": False,
+            "clutter_pct": 20,
+            "crop_height_m": 0.0,
+            "building_height_m": 0.0,
+            "offline_mode": False,
+            "manual_delta_h": 0.0,
+            "use_weather": True,
+            "failover_mode": False,
+            "p2p_mode": False,
+            "parcel_data": None,
+            "map_center": [gw_lat, gw_lon],
+            "map_zoom": 14,
+            "map_basemap": st.session_state.get("map_basemap", "Esri Uydu"),
+            "click_mode": "Tarla Ekle",
+            "cov_view_mode": "Ev Kapsaması",
+            "show_heatmap": True,
+        }
         save_profile(prof_payload)
         loaded_new = load_profile(clean_new) or prof_payload
         _apply_profile_to_state(loaded_new)
+        st.session_state.blank_awaiting_home = True
         st.session_state.new_prof_name_box = ""
-        st.session_state.profile_feedback = ("success", f"'{loaded_new['name']}' yeni profili oluşturuldu ve kaydedildi.")
+        st.session_state.profile_feedback = (
+            "success",
+            f"'{loaded_new['name']}' boş saha profili oluşturuldu. Haritada 1. tıklama Ana Ev, sonraki tıklamalar tarla/röle olarak eklenir.",
+        )
 
 
     elif action_type == "load_dict":
@@ -554,6 +701,11 @@ def _init_session_state() -> None:
             default_prof = profs[0] if profs else None
         if default_prof is not None:
             _apply_profile_to_state(default_prof)
+            st.session_state.w_season_mode = "Takvim & Uydu Otomatik (Güncel)"
+            st.session_state.last_season_mode = "Takvim & Uydu Otomatik (Güncel)"
+            st.session_state.w_analysis_date = datetime.date.today()
+            st.session_state.analysis_date_manual_override = False
+            _sync_auto_phenology_for_date(st.session_state.w_analysis_date)
         else:
             st.session_state.active_profile_name = "Kendi Arazim"
             st.session_state.w_profile_select = "Kendi Arazim"
@@ -608,6 +760,10 @@ def _init_session_state() -> None:
         st.session_state.pending_profile_action = None
     if "analysis_date_manual_override" not in st.session_state:
         st.session_state.analysis_date_manual_override = False
+    if "blank_awaiting_home" not in st.session_state:
+        st.session_state.blank_awaiting_home = False
+    if "p2p_mode" not in st.session_state:
+        st.session_state.p2p_mode = False
     if "last_uploaded_json_sig" not in st.session_state:
         st.session_state.last_uploaded_json_sig = None
     _widget_defaults = {
@@ -623,7 +779,14 @@ def _init_session_state() -> None:
         "w_season_mode": "Takvim & Uydu Otomatik (Güncel)",
         "last_season_mode": "Takvim & Uydu Otomatik (Güncel)",
         "w_clutter_pct": 20,
+        "w_clutter_guide_pick": CLUTTER_GUIDE_PRESETS_TR[0][0],
         "w_crop_height_m": 0.0,
+        "w_building_height_m": 0.0,
+        "w_shadowing_sigma_db": 4.0,
+        "w_mc_trials": 1000,
+        "w_target_margin_db": 10.0,
+        "w_packet_interval_min": 60.0,
+        "w_alarm_attempts": 1,
         "w_offline_mode": False,
         "w_manual_delta_h": 0.0,
         "w_failover_mode": False,
@@ -876,6 +1039,90 @@ def _render_kpi_cards(summary: dict[str, Any], failover_report: dict[str, Any] |
         st.warning(f"**Röle Arıza Testi (Failover):** {failover_report['message']}")
 
 
+def _build_data_health_badge_html(
+    dem_status: dict[str, Any],
+    overpass_info: dict[str, Any] | None,
+    sentinel_info: dict[str, Any] | None,
+    weather_info: dict[str, Any],
+    fx_info: dict[str, Any],
+    offline_mode: bool,
+) -> tuple[str, list[tuple[str, str, str]], bool]:
+    """
+    Sol üst Saha Profili yanındaki 5 noktalı veri kaynakları sağlık rozetini üretir:
+    [1] Rakım (DEM), [2] OSM Arazi/Bina, [3] Sentinel-2 NDVI, [4] Canlı Hava, [5] USD/TRY Kuru.
+    """
+    color_hex = {"green": "#16A34A", "yellow": "#EAB308", "red": "#DC2626"}
+    items: list[tuple[str, str, str]] = []
+
+    # 1. Rakım (DEM)
+    if offline_mode:
+        items.append(("1. Rakım (DEM)", "yellow", "Manuel / Çevrimdışı Kot Modu aktif"))
+    elif dem_status.get("synthetic_fallback") or not dem_status.get("ok", True):
+        items.append(("1. Rakım (DEM)", "red", "3 DEM kaynağı da erişilemedi (Sentetik profil — 🔄 Yenile ile deneyin)"))
+    elif dem_status.get("is_cached"):
+        items.append(("1. Rakım (DEM)", "yellow", f"Önbellek aktif: {dem_status.get('source', '.geo_cache.json')}"))
+    elif dem_status.get("is_live"):
+        items.append(("1. Rakım (DEM)", "green", f"Canlı: {dem_status.get('source', 'Open-Meteo DEM')}"))
+    else:
+        items.append(("1. Rakım (DEM)", "yellow", f"Hazır: {dem_status.get('source', 'Beklemede')}"))
+
+    # 2. OSM Arazi/Bina (Overpass)
+    if overpass_info is None:
+        items.append(("2. OSM Arazi/Bina", "yellow", "Henüz sorgulanmadı — 🔄 Yenile veya 'Uydu + Overpass Çek' ile güncelleyin"))
+    elif not overpass_info.get("ok"):
+        items.append(("2. OSM Arazi/Bina", "red", "Overpass erişilemedi — 🔄 Yenile ile deneyin veya Yoğunluk Rehberi seçin"))
+    elif overpass_info.get("is_cached"):
+        items.append(("2. OSM Arazi/Bina", "yellow", f"Önbellek (.geo_cache.json): %{overpass_info.get('clutter_pct')} yoğunluk"))
+    else:
+        items.append(("2. OSM Arazi/Bina", "green", f"Canlı ({overpass_info.get('endpoint', 'Overpass')}): %{overpass_info.get('clutter_pct')} yoğunluk"))
+
+    # 3. Sentinel-2 NDVI
+    if sentinel_info is None:
+        items.append(("3. Sentinel-2 NDVI", "yellow", "Henüz sorgulanmadı — 🔄 Yenile veya 'Uydu + Overpass Çek' ile güncelleyin"))
+    elif not sentinel_info.get("ok"):
+        items.append(("3. Sentinel-2 NDVI", "red", "Sentinel-2 STAC erişilemedi — 🔄 Yenile ile tekrar deneyin"))
+    elif sentinel_info.get("is_cached") or int(sentinel_info.get("days_ago", 0)) > 30:
+        d_tr = sentinel_info.get("date_tr") or sentinel_info.get("date", "-")
+        items.append(("3. Sentinel-2 NDVI", "yellow", f"Önbellek / Eski sahne ({d_tr}, {sentinel_info.get('days_ago', 0)} gün önce)"))
+    else:
+        d_tr = sentinel_info.get("date_tr") or sentinel_info.get("date", "-")
+        items.append(("3. Sentinel-2 NDVI", "green", f"Canlı & Güncel ({d_tr}, {sentinel_info.get('days_ago', 0)} gün önce, bulut %{sentinel_info.get('cloud_pct', 0):.0f})"))
+
+    # 4. Canlı Hava
+    if not weather_info.get("ok"):
+        items.append(("4. Canlı Hava", "red", "Open-Meteo hava servisine erişilemedi (Standart atmosfer — 🔄 Yenile)"))
+    elif weather_info.get("is_cached"):
+        items.append(("4. Canlı Hava", "yellow", f"Önbellek hava verisi ({weather_info.get('source', '')})"))
+    else:
+        items.append(("4. Canlı Hava", "green", f"Canlı: {weather_info.get('temp_c', 15):.1f} °C, %{weather_info.get('rh_pct', 60):.0f} nem"))
+
+    # 5. USD/TRY Kuru
+    if fx_info.get("is_live"):
+        items.append(("5. USD/TRY Kuru", "green", f"Canlı Kur: 1 USD = {fx_info.get('rate', 50.0):.2f} TL ({fx_info.get('updated_at', '')})"))
+    elif not fx_info.get("ok") and not fx_info.get("is_cached"):
+        items.append(("5. USD/TRY Kuru", "red", "Kur servisine erişilemedi — 🔄 Yenile ile tekrar deneyin"))
+    else:
+        items.append(("5. USD/TRY Kuru", "yellow", f"Önbellek / Baz Kur: 1 USD = {fx_info.get('rate', 50.0):.2f} TL ({fx_info.get('source', '')})"))
+
+    dots_html = []
+    any_non_green = False
+    for name_lbl, lvl, desc in items:
+        if lvl != "green":
+            any_non_green = True
+        safe_tip = f"[{name_lbl}] {desc}".replace('"', "'")
+        dots_html.append(
+            f'<span class="health-dot" style="background:{color_hex[lvl]};" title="{safe_tip}"></span>'
+        )
+    all_tip = " &#10;".join(f"• {nm}: {ds}".replace('"', "'") for nm, _, ds in items)
+    strip_html = (
+        f'<div style="display:flex;align-items:center;justify-content:flex-end;margin-top:4px;">'
+        f'<span class="health-strip" title="{all_tip}">'
+        + "".join(dots_html)
+        + "</span></div>"
+    )
+    return strip_html, items, any_non_green
+
+
 def main() -> None:
     _init_session_state()
     _process_pending_profile_action()
@@ -890,13 +1137,13 @@ def main() -> None:
     # ÜST KÖY ARAMA & HIZLI SENARYO ARAÇ ÇUBUĞU
     # ------------------------------------------------------------------
     with st.container(border=True):
-        c_search, c_btn, c_blank, c_rand_n, c_rand_btn, c_preset = st.columns([3.0, 1.1, 1.5, 0.85, 1.4, 2.0])
+        c_search, c_btn, c_badge = st.columns([3.8, 1.4, 1.55], vertical_alignment="center")
         search_q = c_search.text_input(
             "Köy / İlçe / Şehir Ara (Nominatim OSM - Anahtarsız)",
             placeholder="Köy/ilçe ara (ör. Polatlı Ankara, Lüleburgaz)...",
             label_visibility="collapsed",
         )
-        if c_btn.button("Haritada Bul", use_container_width=True):
+        if c_btn.button("🔍 Haritada Bul", use_container_width=True):
             res = search_location_nominatim(search_q)
             if res["ok"] and res["results"]:
                 st.session_state.search_results = res["results"]
@@ -911,13 +1158,55 @@ def main() -> None:
             else:
                 st.warning(res["error"] or "Sonuç bulunamadı.")
 
-        if c_blank.button("🏠 Yeni Boş Saha", help="Tüm test tarlalarını temizle, sadece Ana Ev ile kendi tarlanı çiz", use_container_width=True):
+        node_cnt = len(st.session_state.nodes)
+        if st.session_state.get("p2p_mode"):
+            badge_txt = "📡 P2P: Nokta A ↔ B"
+        elif st.session_state.get("blank_awaiting_home"):
+            badge_txt = "📍 Boş Saha (Ev Bekleniyor)"
+        else:
+            badge_txt = f"📡 Aktif Düğüm: {node_cnt}"
+        c_badge.markdown(
+            f'<div style="background:#EFF6FF;border:1px solid #BFDBFE;border-radius:8px;padding:7px 10px;'
+            f'text-align:center;font-weight:600;color:#1E3A8A;font-size:0.88rem;white-space:nowrap;">{badge_txt}</div>',
+            unsafe_allow_html=True,
+        )
+
+        c_blank, c_p2p, c_rand_n, c_rand_btn, c_preset = st.columns([1.45, 1.85, 1.2, 1.85, 2.45], vertical_alignment="bottom")
+        if c_blank.button("🏠 Yeni Boş Saha", help="Tüm test tarlalarını temizle, 1. tık Ana Ev, sonraki tıklar tarla olur", use_container_width=True):
             st.session_state.nodes = []
             _clear_node_widget_keys()
+            st.session_state.gateway["name"] = "Ana Ev / Ağ Geçidi"
+            st.session_state.p2p_mode = False
+            st.session_state.blank_awaiting_home = True
+            st.session_state.click_mode = "Tarla Ekle"
             st.session_state.overpass_info = None
             st.rerun()
 
-        rand_count = c_rand_n.number_input("Rastgele Adet", min_value=1, max_value=10, value=4, label_visibility="collapsed")
+        if c_p2p.button("📡 P2P (2 Nokta / Röle)", help="Ev tanımlamadan doğrudan Nokta A ↔ Nokta B arası RF, Fresnel, kırınım ve Monte Carlo analizi", use_container_width=True):
+            gw_lat = float(st.session_state.gateway["lat"])
+            gw_lon = float(st.session_state.gateway["lon"])
+            st.session_state.gateway["name"] = "Nokta A (Röle 1)"
+            def_g = int(st.session_state.get("w_g_node_dbi", 2))
+            def_h = float(st.session_state.get("w_h_node_m", 2.5))
+            if st.session_state.nodes:
+                b_raw = dict(st.session_state.nodes[0])
+                b_raw["id"] = 1
+                b_raw["name"] = "Nokta B (Röle 2)"
+                b_raw["is_relay"] = False
+            else:
+                b_lat, b_lon = destination_point(gw_lat, gw_lon, 850.0, 90.0)
+                b_raw = {"id": 1, "name": "Nokta B (Röle 2)", "lat": b_lat, "lon": b_lon, "is_relay": False, "h_node_m": def_h, "g_node_dbi": def_g}
+            p2p_nodes = [_normalize_node_dict(b_raw, 1, default_h_node_m=def_h, default_g_node_dbi=def_g)]
+            st.session_state.nodes = p2p_nodes
+            _clear_node_widget_keys()
+            _seed_node_widget_keys(p2p_nodes)
+            st.session_state.p2p_mode = True
+            st.session_state.blank_awaiting_home = False
+            st.session_state.click_mode = "Tarla Ekle"
+            st.session_state.overpass_info = None
+            st.rerun()
+
+        rand_count = c_rand_n.number_input("Rastgele Düğüm", min_value=1, max_value=10, value=4)
         if c_rand_btn.button("🎲 Rastgele Tarla", help="Ana Ev etrafında rastgele konumlarda tarla senaryosu üret", use_container_width=True):
             gw, nodes = build_random_scenario(
                 st.session_state.gateway["lat"],
@@ -928,6 +1217,8 @@ def main() -> None:
             nodes = [_normalize_node_dict(n, i, default_h_node_m=2.5, default_g_node_dbi=def_g) for i, n in enumerate(nodes, start=1)]
             st.session_state.gateway = gw
             st.session_state.nodes = nodes
+            st.session_state.p2p_mode = False
+            st.session_state.blank_awaiting_home = False
             _clear_node_widget_keys()
             _seed_node_widget_keys(nodes)
             st.session_state.overpass_info = None
@@ -942,6 +1233,8 @@ def main() -> None:
             nodes = [_normalize_node_dict(n, i, default_h_node_m=2.5, default_g_node_dbi=def_g) for i, n in enumerate(nodes, start=1)]
             st.session_state.gateway = gw
             st.session_state.nodes = nodes
+            st.session_state.p2p_mode = False
+            st.session_state.blank_awaiting_home = False
             _clear_node_widget_keys()
             _seed_node_widget_keys(nodes)
             st.session_state.overpass_info = None
@@ -964,7 +1257,15 @@ def main() -> None:
     # SOL KENAR ÇUBUĞU (Kontroller, Takvim/Uydu, Dışa Aktarım)
     # ------------------------------------------------------------------
     with st.sidebar:
-        st.subheader("📂 Saha Profili")
+        hdr_c1, hdr_c2, hdr_c3 = st.columns([2.15, 1.45, 0.62], vertical_alignment="center")
+        hdr_c1.markdown("**📂 Saha Profili**")
+        sidebar_health_slot = hdr_c2.empty()
+        refresh_sources_clicked = hdr_c3.button(
+            "🔄",
+            key="btn_refresh_all_sources",
+            help="5 açık kaynak veri servisini (DEM, Overpass, Sentinel-2, Hava, USD/TRY) canlı yenile",
+        )
+        sidebar_health_details_slot = st.empty()
         all_profiles = list_profiles()
         profile_names = [p["name"] for p in all_profiles]
         if profile_names:
@@ -1138,49 +1439,114 @@ def main() -> None:
             key="w_module_key",
         )
 
-        h_gw_m = st.slider("Ev / Gateway Anten Yüksekliği (m)", 2.0, 15.0, step=0.5, key="w_h_gw_m")
-        g_gw_dbi = float(st.select_slider("Ev / Gateway Anten Kazancı (dBi)", options=[3, 5, 8], key="w_g_gw_dbi"))
-        h_node_m = st.slider("Varsayılan Tarla Anten Yüksekliği (m)", 0.5, 15.0, step=0.5, key="w_h_node_m")
-        g_node_dbi = float(st.select_slider("Varsayılan Tarla Anten Kazancı (dBi)", options=[2, 3, 5], key="w_g_node_dbi"))
+        h_gw_m = st.slider(
+            "Ev / Gateway Anten Yüksekliği (m)",
+            2.0,
+            MAX_ANTENNA_HEIGHT_M,
+            step=0.5,
+            key="w_h_gw_m",
+            help="Kırsal direk kurulumları için 2–15 m, çatı/bina üstü kurulumlar için 50 m'ye kadar ayarlanabilir.",
+        )
+        g_gw_dbi = float(
+            st.selectbox(
+                "Ev / Gateway Anten Seçimi (Kazanç)",
+                options=list(_GW_GAIN_OPTS),
+                format_func=lambda g: GW_ANTENNA_OPTIONS.get(int(g), f"{g} dBi"),
+                key="w_g_gw_dbi",
+            )
+        )
+        node_count = len(st.session_state.nodes)
+        multi_node_mode = node_count >= 2
+        h_node_m = st.slider(
+            "Varsayılan Tarla / Düğüm Anten Yüksekliği (m)",
+            0.5,
+            MAX_ANTENNA_HEIGHT_M,
+            step=0.5,
+            key="w_h_node_m",
+            disabled=multi_node_mode,
+            help="2+ tarla düğümü varken düğümler aşağıdaki 'Anten Yüksekliği & Kazanç' panelinden ayrı yönetilir.",
+        )
+        g_node_dbi = float(
+            st.selectbox(
+                "Varsayılan Tarla / Düğüm Anten Kazancı",
+                options=list(_NODE_GAIN_OPTS),
+                format_func=lambda g: NODE_ANTENNA_OPTIONS.get(int(g), f"{g} dBi"),
+                key="w_g_node_dbi",
+                disabled=multi_node_mode,
+            )
+        )
+        if node_count == 1:
+            only_nd = st.session_state.nodes[0]
+            only_nd["h_node_m"] = round(float(h_node_m), 1)
+            only_nd["g_node_dbi"] = int(round(g_node_dbi))
+            st.session_state[f"hnode_{only_nd['id']}"] = only_nd["h_node_m"]
+            st.session_state[f"gnode_{only_nd['id']}"] = only_nd["g_node_dbi"]
 
         if st.session_state.nodes:
-            with st.expander("📏 Düğüm Bazlı Anten Yüksekliği (h_node) & Kazanç", expanded=True):
-                st.caption("Her tarla/röle düğümü için ayrı anten yüksekliği (0.5–15.0 m) ve kazanç (dBi):")
+            with st.expander("📏 Anten Yüksekliği & Kazanç", expanded=multi_node_mode):
+                if not multi_node_mode:
+                    st.caption("Tek düğüm modunda üstteki genel varsayılan anten ayarları aktiftir (düğüm bazlı panel pasif).")
+                else:
+                    st.caption("Her tarla/röle/bina düğümü için ayrı anten yüksekliği (0.5–50.0 m) ve kazanç (Omni / Yagi dBi):")
                 for nd in st.session_state.nodes:
                     nid = int(nd["id"])
                     if f"hnode_{nid}" not in st.session_state:
                         st.session_state[f"hnode_{nid}"] = float(get_node_h_m(nd, h_node_m))
                     if f"gnode_{nid}" not in st.session_state:
                         g0 = int(round(get_node_g_dbi(nd, g_node_dbi)))
-                        st.session_state[f"gnode_{nid}"] = g0 if g0 in (2, 3, 5) else 2
-                    nh_c1, nh_c2, nh_c3 = st.columns([2.2, 1.55, 1.25], vertical_alignment="center")
-                    role_tag = " *(Röle)*" if nd.get("is_relay") else ""
-                    nh_c1.markdown(f"<small><b>{nd['name']}</b>{role_tag}</small>", unsafe_allow_html=True)
+                        st.session_state[f"gnode_{nid}"] = g0 if g0 in _NODE_GAIN_OPTS else 2
+                    role_tag = (
+                        " *(Röle)*"
+                        if (nd.get("is_relay") and "(röle)" not in str(nd.get("name", "")).lower())
+                        else ""
+                    )
+                    st.markdown(f"<small><b>{nd['name']}</b>{role_tag}</small>", unsafe_allow_html=True)
+                    nh_c2, nh_c3 = st.columns([1.0, 1.45], vertical_alignment="center")
                     nh_c2.number_input(
                         f"{nd['name']} h_node (m)",
                         min_value=0.5,
-                        max_value=15.0,
+                        max_value=MAX_ANTENNA_HEIGHT_M,
                         step=0.5,
                         format="%.1f",
                         key=f"hnode_{nid}",
                         on_change=_sync_nodes_from_widgets,
                         label_visibility="collapsed",
+                        disabled=not multi_node_mode,
                     )
                     nh_c3.selectbox(
                         f"{nd['name']} Kazanç (dBi)",
-                        options=[2, 3, 5],
-                        format_func=lambda x: f"{x} dBi",
+                        options=list(_NODE_GAIN_OPTS),
+                        format_func=lambda x: f"{x} dBi Yagi" if int(x) in (6, 9, 12) else f"{x} dBi",
                         key=f"gnode_{nid}",
                         on_change=_sync_nodes_from_widgets,
                         label_visibility="collapsed",
+                        disabled=not multi_node_mode,
                     )
-                _sync_nodes_from_widgets()
+                if multi_node_mode:
+                    _sync_nodes_from_widgets()
                 st.button(
                     "↕️ Varsayılan Boy/Kazancı Tüm Düğümlere Uygula",
                     key="btn_apply_all_hnode",
                     on_click=_on_apply_default_antenna_to_all_nodes,
                     use_container_width=True,
+                    disabled=not multi_node_mode,
                 )
+
+        etsi_live = check_etsi_compliance(
+            module_key,
+            g_gw_dbi,
+            [get_node_g_dbi(n, g_node_dbi) for n in st.session_state.nodes],
+            default_g_node_dbi=g_node_dbi,
+        )
+        if not etsi_live["is_compliant"]:
+            b_cls = "etsi-badge-red" if etsi_live["severity"] == "red" else "etsi-badge-yellow"
+            b_icon = "⛔" if etsi_live["severity"] == "red" else "⚠️"
+            st.markdown(
+                f'<div class="{b_cls}"><b>{b_icon} ETSI EN 300 220 yasal sınırının üzerinde — yalnızca teorik kıyaslama</b><br>'
+                f'<small>P<sub>tx</sub> = +{etsi_live["tx_power_dbm"]:.0f} dBm | Maks. G<sub>tx</sub> = {etsi_live["max_g_tx_dbi"]:.0f} dBi → '
+                f'<b>{etsi_live["max_eirp_dbm"]:.2f} dBm EIRP</b> ({etsi_live["max_erp_dbm"]:.2f} dBm ERP &gt; 14 dBm)</small></div>',
+                unsafe_allow_html=True,
+            )
 
         st.subheader("2. Takvim, Mahsül & Güncel Uydu Analizi")
         if (
@@ -1214,8 +1580,12 @@ def main() -> None:
         study_bbox = compute_study_area_bbox(st.session_state.gateway, st.session_state.nodes)
         st.caption(f"📐 **Yoğunluk Sorgu Kapsamı:** {study_bbox['scope_summary']}")
 
-        if st.button("🛰️ Güncel Uydu (Sentinel-2 NDVI) + Overpass Çek", use_container_width=True):
-            with st.spinner("Sentinel-2 L2A uydu sahnesi ve Overpass arazi verisi sorgulanıyor..."):
+        if st.button("🛰️ Güncel Uydu (Sentinel-2 NDVI) + Overpass Çek", use_container_width=True) or refresh_sources_clicked:
+            with st.spinner("Açık kaynak uydu, Overpass arazi, DEM, hava ve kur servisleri sorgulanıyor..."):
+                if refresh_sources_clicked:
+                    st.cache_data.clear()
+                    st.session_state.elevation_cache = {}
+                    st.session_state.fx_info = fetch_usd_try_rate()
                 s2 = fetch_recent_sentinel2_imagery_and_ndvi(
                     st.session_state.gateway, st.session_state.nodes, target_date=analysis_date
                 )
@@ -1235,6 +1605,8 @@ def main() -> None:
                     st.session_state.w_clutter_pct = int(pheno_preview["recommended_clutter_pct"])
                     if st.session_state.get("w_season_mode") == "Takvim & Uydu Otomatik (Güncel)":
                         st.session_state.w_crop_height_m = float(pheno_preview["crop_height_m"])
+                    if crop_code == "SEHIR" and ov.get("est_building_height_m"):
+                        st.session_state.w_building_height_m = float(ov["est_building_height_m"])
 
         pheno = estimate_daily_crop_and_season(
             st.session_state.gateway["lat"],
@@ -1287,12 +1659,60 @@ def main() -> None:
             "Bitki / Ağaç / Bina Yoğunluğu (%)",
             min_value=0,
             max_value=100,
-            step=10,
+            step=5,
             key="w_clutter_pct",
             help="%0: n=2.5, +0 dB | %100: n=3.4, +18 dB ITU-R P.833 / Weissberger zayıflama",
         )
         st.session_state.clutter_pct = clutter_pct
-        crop_height_m = st.slider("Mevsimlik Ürün Boyu (m)", 0.0, 2.5, step=0.1, key="w_crop_height_m")
+
+        st.selectbox(
+            "🧭 Tahmini Yoğunluk Rehberi (Hızlı Seçim)",
+            options=[lbl for lbl, _ in CLUTTER_GUIDE_PRESETS_TR],
+            key="w_clutter_guide_pick",
+            on_change=_on_clutter_guide_select,
+            help="Overpass erişilemediğinde veya hızlı ortam karşılaştırmasında yoğunluk kaydırıcısını tek tıkla ayarlar.",
+        )
+
+        is_urban_mode = crop_code == "SEHIR"
+        hb_col1, hb_col2 = st.columns(2)
+        crop_height_m = hb_col1.slider(
+            "Mevsimlik Ürün Boyu (m)",
+            0.0,
+            2.5,
+            step=0.1,
+            key="w_crop_height_m",
+            disabled=is_urban_mode,
+        )
+        raw_building_height_m = hb_col2.number_input(
+            "Ort. Bina Boyu (m)",
+            min_value=0.0,
+            max_value=45.0,
+            step=0.5,
+            format="%.1f",
+            key="w_building_height_m",
+            disabled=not is_urban_mode,
+            help="Şehir / Yapılaşmış Alan Modunda aktiftir (OSM building:levels × 3.2 m tahmini). Kırsal tarla modunda pasiftir ve tarla hesabını etkilemez.",
+        )
+        effective_building_height_m = float(raw_building_height_m) if is_urban_mode else 0.0
+        if (
+            not is_urban_mode
+            and st.session_state.overpass_info
+            and st.session_state.overpass_info.get("high_building_density")
+            and st.session_state.overpass_info.get("est_building_height_m")
+        ):
+            st.caption(
+                f"🏙️ OSM yüksek bina yoğunluğu algıladı (~`{st.session_state.overpass_info['est_building_height_m']:.1f} m`). "
+                "Kırsal tarla modeli korundu; kentsel analiz için **Şehir / Yapılaşmış Alan Modu** seçebilirsiniz."
+            )
+
+        shadowing_sigma_db = float(
+            st.selectbox(
+                "Log-Normal Gölgeleme Standart Sapması (σ)",
+                options=list(SHADOWING_SIGMA_OPTIONS.keys()),
+                format_func=lambda s: SHADOWING_SIGMA_OPTIONS.get(float(s), f"{s} dB"),
+                key="w_shadowing_sigma_db",
+            )
+        )
 
         offline_mode = st.checkbox("Çevrimdışı / Manuel Kot Farkı Modu", key="w_offline_mode")
         manual_delta_h = 0.0
@@ -1300,6 +1720,41 @@ def main() -> None:
             manual_delta_h = st.slider("Manuel Kot Farkı Δh (m) [Tarla - Ev]", -30.0, 60.0, step=1.0, key="w_manual_delta_h")
 
         st.subheader("3. Topoloji & Dayanıklılık")
+        mc_trials = int(
+            st.selectbox(
+                "Monte Carlo Deneme Sayısı",
+                options=list(MONTE_CARLO_OPTIONS.keys()),
+                format_func=lambda n: MONTE_CARLO_OPTIONS.get(int(n), f"{n:,}"),
+                key="w_mc_trials",
+                help="1.000.000 denemede hız ve düşük RAM için np.float32 ve düğüm bazlı bağımsız seed (RANDOM_SEED + node_id) kullanılır.",
+            )
+        )
+        target_margin_db = float(
+            st.radio(
+                "Hedef Güvenlik Marjı",
+                options=list(TARGET_MARGIN_OPTIONS.keys()),
+                format_func=lambda m: TARGET_MARGIN_OPTIONS.get(float(m), f"{m} dB"),
+                horizontal=True,
+                key="w_target_margin_db",
+            )
+        )
+        packet_interval_min = float(
+            st.selectbox(
+                "Periyodik Paket Aralığı (ETSI %1 Görev Döngüsü)",
+                options=list(_PACKET_INTERVAL_OPTS.keys()),
+                format_func=lambda m: _PACKET_INTERVAL_OPTS.get(float(m), f"{m} dk"),
+                key="w_packet_interval_min",
+            )
+        )
+        alarm_attempts = int(
+            st.select_slider(
+                "Alarm Tekrar Gönderimi (ACK / Deneme k)",
+                options=[1, 2, 3],
+                format_func=lambda k: "1 Deneme (Makale)" if int(k) == 1 else f"{k} Deneme (ACK + {int(k)-1} Tekrar)",
+                key="w_alarm_attempts",
+                help="Efektif alarm teslim oranını 1 - (1 - PDR)^k formülüyle ve günlük ek enerji etkisini hesaplar.",
+            )
+        )
         failover_mode = st.checkbox(
             "Röle Arıza Testi (Failover)",
             key="w_failover_mode",
@@ -1311,6 +1766,7 @@ def main() -> None:
             key="w_use_weather",
             help="Yüksek nem (>%75) veya yağışta ıslak bitki örtüsü için +1…+4 dB ek zayıflama uygular.",
         )
+        sidebar_duty_slot = st.empty()
 
         st.divider()
         export_clicked = st.button(
@@ -1331,10 +1787,16 @@ def main() -> None:
         "h_node_m": h_node_m,
         "g_node_dbi": g_node_dbi,
         "clutter_pct": clutter_pct,
-        "crop_height_m": crop_height_m,
+        "crop_height_m": 0.0 if is_urban_mode else crop_height_m,
+        "building_height_m": effective_building_height_m,
         "offline_mode": offline_mode,
         "manual_delta_h": manual_delta_h,
         "failover_mode": failover_mode,
+        "mc_trials": mc_trials,
+        "shadowing_sigma_db": shadowing_sigma_db,
+        "target_margin_db": target_margin_db,
+        "packet_interval_min": packet_interval_min,
+        "alarm_attempts": alarm_attempts,
     }
 
     network_result = evaluate_network(
@@ -1343,6 +1805,39 @@ def main() -> None:
         params,
         elevation_cache=st.session_state.elevation_cache,
     )
+
+    # Sol üst 5 noktalı veri kaynakları sağlık rozeti ve ETSI %1 Duty Cycle uyarısını doldur
+    dem_status = get_last_dem_status()
+    badge_html, badge_items, badge_has_issue = _build_data_health_badge_html(
+        dem_status,
+        st.session_state.overpass_info,
+        st.session_state.sentinel_info,
+        weather,
+        st.session_state.fx_info,
+        offline_mode,
+    )
+    sidebar_health_slot.markdown(badge_html, unsafe_allow_html=True)
+    with sidebar_health_details_slot.container():
+        dot_emoji = {"green": "🟢", "yellow": "🟡", "red": "🔴"}
+        with st.expander("Veri Kaynakları Durumu (5 Servis)", expanded=any(lv == "red" for _, lv, _ in badge_items)):
+            for nm, lv, ds in badge_items:
+                st.caption(f"{dot_emoji[lv]} **{nm}:** {ds}")
+            if badge_has_issue:
+                st.caption("💡 Önbellekteki veya erişilemeyen servisleri canlı çekmek için üstteki **🔄** (Yenile) butonuna basın.")
+
+    dc_violations = network_result.get("duty_cycle_violations", [])
+    if dc_violations:
+        v_lines = ", ".join(
+            f"**{v['name']}** (SF{v['sf']}, ToA {v['toa_ms']:.0f} ms → `%{max(v['duty_cycle_pct'], v['hourly_with_alarm_dc_pct']):.2f}`, min. yasal aralık ≥ `{v['min_legal_interval_s']:.0f} sn`)"
+            for v in dc_violations
+        )
+        sidebar_duty_slot.warning(f"⚠️ **ETSI %1 Görev Döngüsü (Duty Cycle) Aşıldı:** {v_lines}")
+    elif network_result["nodes"]:
+        max_dc = max(
+            (r["duty_cycle"]["duty_cycle_pct"] for r in network_result["nodes"] if not r["is_failed_relay"]),
+            default=0.0,
+        )
+        sidebar_duty_slot.caption(f"✅ ETSI Görev Döngüsü Uyumlu: Maks. `%{max_dc:.3f}` ≤ `%1,00`")
     active_fx_rate = st.session_state.fx_info["rate"] if st.session_state.use_live_fx else None
     advisor_result = generate_recommendations_and_bom(
         network_result,
@@ -1389,25 +1884,32 @@ def main() -> None:
                 use_container_width=True,
             )
 
-    if not network_result["api_online"] and st.session_state.nodes:
+    if network_result.get("synthetic_dem_fallback") and st.session_state.nodes:
+        st.warning(
+            "⚠️ **3 DEM Rakım Kaynağına Erişilemedi:** Open-Meteo, OpenTopoData ve Open-Elevation "
+            "servisleri yanıt vermedi ve yerel `.geo_cache.json` önbelleğinde bu koordinatlar bulunamadı. "
+            "Geçici olarak sentetik Δh arazi profili kullanılıyor (sol üstteki 🔄 Yenile butonuyla tekrar deneyebilirsiniz)."
+        )
+    elif not network_result["api_online"] and st.session_state.nodes:
         st.info(
             f"Rakım Kaynağı: **{network_result['elevation_source']}** — "
-            "API yanıt vermediğinde veya çevrimdışı modda sistem otomatik olarak manuel sürgü değerlerini kullanır."
+            "Çevrimdışı / manuel kot farkı sürgüsü kullanılıyor."
         )
 
     _render_kpi_cards(network_result["summary"], network_result["failover_report"])
     st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
 
     # ------------------------------------------------------------------
-    # 5 SEKMELİ ANA MÜHENDİSLİK ARAYÜZÜ
+    # 6 SEKMELİ ANA MÜHENDİSLİK ARAYÜZÜ
     # ------------------------------------------------------------------
-    tab1, tab2, tab3, tab4, tab5 = st.tabs(
+    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
         [
             "1. Kapsama Haritası",
             "2. Fresnel Profili",
             "3. Atlama Analizi",
             "4. Enerji & ToA",
             "5. Donanım & Maliyet",
+            "6. Saha Doğrulama (Validation)",
         ]
     )
 
@@ -1417,6 +1919,16 @@ def main() -> None:
     with tab1:
         col_map, col_info = st.columns([3.0, 1.3])
         with col_map:
+            if st.session_state.get("blank_awaiting_home"):
+                st.info(
+                    "📍 **Boş Saha Modu:** Haritada **1. tıklamanız** Ana Ev / Başlangıç Noktası olarak ayarlanacaktır. "
+                    "Sonraki tıklamalar **Tarla / Röle** düğümü olarak eklenir."
+                )
+            elif st.session_state.get("p2p_mode"):
+                st.info(
+                    "📡 **Noktadan Noktaya (P2P / 2 Röle) Modu:** Ev tanımlamadan doğrudan **Nokta A ↔ Nokta B** arası "
+                    "RF, Fresnel, kırınım ve Monte Carlo analizi yapılıyor. İşaretçileri sürükleyebilir veya haritaya tıklayarak **Nokta B** konumunu güncelleyebilirsiniz."
+                )
             field_node = None
             mc_top1, mc_top2 = st.columns([1.35, 2.25])
             selected_basemap = mc_top1.radio(
@@ -1520,19 +2032,46 @@ def main() -> None:
                                         st.rerun()
                                     break
 
-            # 2) Boş alana harita tıklaması (Ev Seç veya Tarla Ekle)
+            # 2) Boş alana harita tıklaması (Boş Saha 1. tık = Ev, Ev Seç, P2P veya Tarla Ekle)
             clicked = map_out.get("last_clicked") if isinstance(map_out, dict) else None
             if not handled_drag and clicked and "lat" in clicked and "lng" in clicked:
                 coord_sig = (round(float(clicked["lat"]), 6), round(float(clicked["lng"]), 6), click_mode)
                 if coord_sig != st.session_state.last_map_click:
                     st.session_state.last_map_click = coord_sig
-                    if click_mode == "Ev Seç":
+                    if st.session_state.get("blank_awaiting_home") and click_mode in ("Tarla Ekle", "Ev Seç"):
+                        st.session_state.gateway["lat"] = float(clicked["lat"])
+                        st.session_state.gateway["lon"] = float(clicked["lng"])
+                        st.session_state.map_center = [float(clicked["lat"]), float(clicked["lng"])]
+                        st.session_state.blank_awaiting_home = False
+                        st.session_state.click_mode = "Tarla Ekle"
+                        st.session_state.overpass_info = None
+                        st.session_state.sentinel_info = None
+                        st.rerun()
+                    elif click_mode == "Ev Seç":
                         st.session_state.gateway["lat"] = float(clicked["lat"])
                         st.session_state.gateway["lon"] = float(clicked["lng"])
                         st.session_state.map_center = [float(clicked["lat"]), float(clicked["lng"])]
                         st.rerun()
                     elif click_mode == "Tarla Ekle":
-                        if len(st.session_state.nodes) >= 10:
+                        if st.session_state.get("p2p_mode"):
+                            if st.session_state.nodes:
+                                st.session_state.nodes[0]["lat"] = float(clicked["lat"])
+                                st.session_state.nodes[0]["lon"] = float(clicked["lng"])
+                            else:
+                                new_nd = {
+                                    "id": 1,
+                                    "name": "Nokta B (Röle 2)",
+                                    "lat": float(clicked["lat"]),
+                                    "lon": float(clicked["lng"]),
+                                    "is_relay": False,
+                                    "h_node_m": float(st.session_state.get("w_h_node_m", 2.5)),
+                                    "g_node_dbi": int(st.session_state.get("w_g_node_dbi", 2)),
+                                }
+                                st.session_state.nodes.append(new_nd)
+                                _seed_node_widget_keys([new_nd])
+                            st.session_state.overpass_info = None
+                            st.rerun()
+                        elif len(st.session_state.nodes) >= 10:
                             st.warning("En fazla 10 tarla düğümü eklenebilir.")
                         else:
                             next_id = max([n["id"] for n in st.session_state.nodes], default=0) + 1
@@ -1557,8 +2096,13 @@ def main() -> None:
                 f"- **Bölge & Mahsül:** {pheno['region_name']} / {pheno['crop_name']}\n"
                 f"- **Tarih & Evre:** {pheno['date_str']} ({pheno['season_tr']})\n"
                 f"- **Modül:** {MODULE_PROFILES[module_key]['short_label']}\n"
-                f"- **Yol Kaybı Üssü (n):** `{n_exp:.2f}` (+{c_loss:.1f} dB clutter)\n"
-                f"- **Ürün Boyu:** `{crop_height_m:.2f} m`\n"
+                f"- **Yol Kaybı Üssü (n):** `{n_exp:.2f}` (+{c_loss:.1f} dB clutter) | **σ:** `{shadowing_sigma_db:.0f} dB`\n"
+                + (
+                    f"- **Ort. Bina Boyu (Şehir Modu):** `{effective_building_height_m:.1f} m`\n"
+                    if is_urban_mode
+                    else f"- **Ürün Boyu:** `{crop_height_m:.2f} m`\n"
+                )
+                + f"- **Monte Carlo:** `{mc_trials:,}` deneme | **Hedef Marj:** `≥ {target_margin_db:.0f} dB`\n"
                 f"- **Rakım Kaynağı:** `{network_result['elevation_source']}`\n"
                 f"- **Tıklama Modu:** `{click_mode}`\n"
                 f"- **Canlı Hava ({weather['source']}):** {weather['temp_c']:.1f} °C, %{weather['rh_pct']:.0f} nem, "
@@ -1628,7 +2172,19 @@ def main() -> None:
                     name="Gerçek Arazi (+Dünya Eğriliği)",
                 )
             )
-            if crop_height_m > 0.05:
+            if effective_building_height_m > 0.05:
+                fig_fres.add_trace(
+                    go.Scatter(
+                        x=d_arr,
+                        y=fr["obstacle_elev"],
+                        fill="tonexty",
+                        mode="lines",
+                        line=dict(color="#475569", width=1.4),
+                        fillcolor="rgba(100, 116, 139, 0.45)",
+                        name=f"Ortalama Bina Dokusu ({effective_building_height_m:.1f} m)",
+                    )
+                )
+            elif crop_height_m > 0.05:
                 fig_fres.add_trace(
                     go.Scatter(
                         x=d_arr,
@@ -1703,6 +2259,7 @@ def main() -> None:
                 dsim["pdr_pct"],
                 fr["min_fresnel_pct"],
                 fr["diffraction_loss_db"],
+                target_margin_db=target_margin_db,
             )
             metrics_line = (
                 f"(`{sel_row['name']}` — Marj: **{dsim['link_margin_db']:.1f} dB**, "
@@ -1715,17 +2272,23 @@ def main() -> None:
                 st.info(f"ℹ️ **{link_cls['label']}:** {link_cls['description']}\n\n{metrics_line}")
             else:
                 fres_remedy = solve_fresnel_clearance_targets(
-                    fr, h_gw_m=h_gw_m, h_node_m=sel_node_h, crop_height_m=crop_height_m, max_h_node_m=15.0
+                    fr,
+                    h_gw_m=h_gw_m,
+                    h_node_m=sel_node_h,
+                    crop_height_m=0.0 if is_urban_mode else crop_height_m,
+                    max_h_node_m=MAX_ANTENNA_HEIGHT_M,
+                    building_height_m=effective_building_height_m,
+                    max_h_gw_m=MAX_ANTENNA_HEIGHT_M,
                 )
                 gw_hint = (
                     f"en az **{fres_remedy['req_h_gw_m']:.1f} m**'ye"
                     if fres_remedy["req_h_gw_m"] is not None
-                    else "15.0 m sınırının üzerine (tek başına yetmiyor)"
+                    else f"{MAX_ANTENNA_HEIGHT_M:.0f} m sınırının üzerine (tek başına yetmiyor)"
                 )
                 node_hint = (
                     f"en az **{fres_remedy['req_h_node_m']:.1f} m**'ye"
                     if fres_remedy["req_h_node_m"] is not None
-                    else "15.0 m sınırının üzerine (tek başına yetmiyor)"
+                    else f"{MAX_ANTENNA_HEIGHT_M:.0f} m sınırının üzerine (tek başına yetmiyor)"
                 )
                 msg_body = (
                     f"{metrics_line}\n\n"
@@ -1818,10 +2381,98 @@ def main() -> None:
                 row=1,
                 col=2,
             )
-            fig_cmp.add_hline(y=10.0, line_dash="dash", line_color="#16A34A", row=1, col=1)
+            fig_cmp.add_hline(y=target_margin_db, line_dash="dash", line_color="#16A34A", row=1, col=1)
             fig_cmp.add_hline(y=95.0, line_dash="dash", line_color="#16A34A", row=1, col=2)
             fig_cmp.update_layout(barmode="group", template="plotly_white", height=420)
             st.plotly_chart(fig_cmp, use_container_width=True)
+
+            if alarm_attempts > 1:
+                sample_gains = [
+                    f"**{r['name']}**: `%{r['route'].get('raw_pdr_pct', r['route']['active_pdr_pct']):.1f}` → **`%{r['route']['effective_alarm_pdr_pct']:.2f}`** (+`{r['active_energy'].get('extra_retry_mah_rail', 0.0):.2f}` mAh/gün)"
+                    for r in active_nodes
+                ]
+                st.info(
+                    f"🔁 **Alarm Tekrar Gönderimi (k={alarm_attempts} deneme, Efektif PDR = 1 - (1 - PDR)^k):** "
+                    + " | ".join(sample_gains)
+                )
+
+            # Canlı 60 Kutulu Monte Carlo RSSI Dağılım Histogramı
+            st.subheader("Canlı Monte Carlo RSSI Dağılım Histogramı (60 Kutu)")
+            hc1, hc2 = st.columns([2.0, 2.0])
+            hist_node_name = hc1.selectbox(
+                "Histogramı İncelenecek Düğüm",
+                [r["name"] for r in active_nodes],
+                key="w_hist_node_select",
+            )
+            hist_row = next(r for r in active_nodes if r["name"] == hist_node_name)
+            leg_options: list[tuple[str, dict[str, Any]]] = [
+                (f"Doğrudan Hat ({hist_row['name']} → Ev, {hist_row['dist_m']:.0f} m)", hist_row["direct_sim"])
+            ]
+            if hist_row["route"].get("hop1_sim") is not None and hist_row["route"].get("relay_name"):
+                r_nm = hist_row["route"]["relay_name"]
+                leg_options.append(
+                    (f"1. Atlama ({hist_row['name']} → {r_nm}, {hist_row['route']['hop1_dist_m']:.0f} m)", hist_row["route"]["hop1_sim"])
+                )
+                leg_options.append(
+                    (f"2. Atlama ({r_nm} → Ev)", hist_row["route"]["hop2_sim"])
+                )
+            picked_leg_lbl = hc2.selectbox(
+                "Bağlantı Bacağı",
+                [lbl for lbl, _ in leg_options],
+                key="w_hist_leg_select",
+            )
+            hist_sim = dict(leg_options)[picked_leg_lbl]
+            h_counts = np.asarray(hist_sim.get("hist_counts", []), dtype=float)
+            h_edges = np.asarray(hist_sim.get("hist_edges", []), dtype=float)
+            if len(h_counts) == 60 and len(h_edges) == 61:
+                centers = 0.5 * (h_edges[:-1] + h_edges[1:])
+                widths = (h_edges[1:] - h_edges[:-1]) * 0.92
+                sens_thr = float(hist_sim.get("opt_sens_dbm", -132.0))
+                opt_sf_h = int(hist_sim["optimal_sf"])
+                bar_colors = ["#0D9488" if c >= sens_thr else "#EF4444" for c in centers]
+
+                fig_hist = go.Figure()
+                fig_hist.add_trace(
+                    go.Bar(
+                        x=centers,
+                        y=h_counts,
+                        width=widths,
+                        marker_color=bar_colors,
+                        name="Monte Carlo RSSI Frekansı",
+                        hovertemplate="RSSI: %{x:.1f} dBm<br>Paket Sayısı: %{y:,.0f}<extra></extra>",
+                    )
+                )
+                fig_hist.add_vline(
+                    x=sens_thr,
+                    line_color="#DC2626",
+                    line_width=2.6,
+                    line_dash="dash",
+                    annotation_text=f"Hassasiyet Eşiği: {sens_thr:.1f} dBm (SF{opt_sf_h})",
+                    annotation_position="top left",
+                    annotation_font_color="#DC2626",
+                )
+                fig_hist.add_vline(
+                    x=float(hist_sim["rssi_mean_dbm"]),
+                    line_color="#1D4ED8",
+                    line_width=1.8,
+                    line_dash="dot",
+                    annotation_text=f"Ort. RSSI: {hist_sim['rssi_mean_dbm']:.1f} dBm",
+                    annotation_position="top right",
+                    annotation_font_color="#1D4ED8",
+                )
+                fig_hist.update_layout(
+                    title=(
+                        f"{picked_leg_lbl} — N={hist_sim.get('mc_trials', mc_trials):,} Deneme | "
+                        f"σ={hist_sim.get('shadowing_sigma_db', shadowing_sigma_db):.1f} dB | "
+                        f"Seed={hist_sim.get('random_seed', 42)} | PDR=%{hist_sim['pdr_pct']:.2f}"
+                    ),
+                    xaxis_title="Alınan Sinyal Gücü, RSSI (dBm)",
+                    yaxis_title="Deneme / Paket Sayısı",
+                    template="plotly_white",
+                    height=370,
+                    showlegend=False,
+                )
+                st.plotly_chart(fig_hist, use_container_width=True)
 
             st.subheader("Atlama Karar Özeti & Röle Önerisi")
             hop_decisions = build_hop_decision_summaries(network_result, summer_result=res_summer)
@@ -1869,9 +2520,23 @@ def main() -> None:
         )
         mcolors = {"E32_14DBM": "#16A34A", "E32_20DBM": "#D97706", "E32_30DBM": "#DC2626"}
         for mkey, mprof in MODULE_PROFILES.items():
-            mahs = [calculate_daily_energy(sf, mkey, is_relay=False)["mah_per_day_rail"] for sf in sfs]
+            mahs = [
+                calculate_daily_energy(
+                    sf,
+                    mkey,
+                    is_relay=False,
+                    packet_interval_min=packet_interval_min,
+                    alarm_attempts=alarm_attempts,
+                )["mah_per_day_rail"]
+                for sf in sfs
+            ]
             fig_en.add_trace(
-                go.Bar(name=mprof["short_label"], x=[f"SF{s}" for s in sfs], y=mahs, marker_color=mcolors[mkey]),
+                go.Bar(
+                    name=mprof["short_label"],
+                    x=[f"SF{s}" for s in sfs],
+                    y=mahs,
+                    marker_color=mcolors.get(mkey, mprof.get("color", "#0284C7")),
+                ),
                 row=1,
                 col=2,
             )
@@ -1888,7 +2553,9 @@ def main() -> None:
                         "Rol": "Aktif Röle" if r["is_acting_relay"] else "Tarla Düğümü",
                         "Aktif SF": f"SF{r['route']['active_sf']}",
                         "ToA (ms)": ae["toa_ms"],
+                        "ETSI Görev Döngüsü (%)": r["duty_cycle"]["duty_cycle_pct"],
                         "Günlük Tüketim (mAh/gün)": ae["mah_per_day_rail"],
+                        "Ek Tekrar Enerjisi (mAh/gün)": ae.get("extra_retry_mah_rail", 0.0),
                         "12V Çekiş (mAh/gün)": ae["mah_per_day_12v"],
                         "12V 7Ah Akü Etkisi (%/gün)": ae["battery_daily_pct"],
                         "7Ah Akü Otonomi (Gün)": ae["autonomy_days_7ah"],
@@ -2011,10 +2678,23 @@ def main() -> None:
             tarla_h_sub = f"{(nd_hs[0] if nd_hs else h_node_m):.1f}m"
         else:
             tarla_h_sub = f"{min(nd_hs):.1f}–{max(nd_hs):.1f}m"
+        active_usd_rate = (
+            float(st.session_state.fx_info["rate"])
+            if (st.session_state.use_live_fx and st.session_state.fx_info.get("rate"))
+            else 50.0
+        )
+        total_bom_usd = total_bom_try / active_usd_rate
+        elec_bom_usd = elec_bom_try / active_usd_rate
+        mast_bom_usd = mast_bom_try / active_usd_rate
         bm1, bm2, bm3 = st.columns(3)
-        bm1.metric("Elektronik & Sensör & Kutu Toplamı", f"{elec_bom_try:,.0f} TL")
-        bm2.metric("Dinamik Direk & Kablo Yükseltme Payı", f"{mast_bom_try:,.0f} TL", f"Ev: {h_gw_m:.1f}m | Tarla: {tarla_h_sub}")
-        bm3.metric("Tahmini Toplam Sistem Maliyeti", f"{total_bom_try:,.0f} TL")
+        bm1.metric("Elektronik & Sensör & Kutu Toplamı", f"{elec_bom_try:,.0f} TL", f"≈ ${elec_bom_usd:,.2f} USD")
+        bm2.metric("Dinamik Direk & Kablo Yükseltme Payı", f"{mast_bom_try:,.0f} TL", f"≈ ${mast_bom_usd:,.2f} USD | Ev: {h_gw_m:.1f}m | Tarla: {tarla_h_sub}")
+        bm3.metric("Tahmini Toplam Sistem Maliyeti", f"{total_bom_try:,.0f} TL", f"≈ ${total_bom_usd:,.2f} USD (1$={active_usd_rate:.2f} TL)")
+        st.caption(
+            "Baz USD ($) birim fiyatları güncel piyasa değerlerine göre hesaplanmıştır: "
+            "E32-900T20D ($13.00), E22-900T22D SX1262 ($15.80), RFM95W ($7.80), "
+            "6/9/12 dBi Yönlü Yagi Antenler ($12.40 / $19.00 / $27.00)."
+        )
 
         csv_bytes = edited_bom_df.to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig")
         st.download_button(
@@ -2023,6 +2703,168 @@ def main() -> None:
             file_name="lora_cit_bom_listesi.csv",
             mime="text/csv",
             type="primary",
+        )
+
+    # SEKME 6: Saha Doğrulama (Validation)
+    with tab6:
+        st.subheader("Gerçek Saha Ölçümü vs. RF Simülasyon Doğrulama (Validation)")
+        st.caption(
+            "Sahada ölçülen gerçek RSSI (ve opsiyonel SNR / PDR) CSV verilerini yükleyerek aktif simülasyon modeliyle "
+            "otomatik kıyaslayın ve RMSE / MAE doğruluk metriklerini hesaplayın."
+        )
+
+        vc1, vc2 = st.columns([1.35, 2.65], vertical_alignment="top")
+        sample_val_csv = build_sample_validation_csv(network_result)
+        vc1.download_button(
+            "📥 Örnek Saha Ölçüm CSV Şablonu İndir",
+            data=sample_val_csv.encode("utf-8-sig"),
+            file_name="ornek_saha_olcum_sablonu.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+        preview_sample = vc1.checkbox(
+            "Örnek şablon verisiyle canlı önizle",
+            value=False,
+            key="w_val_preview_sample",
+        )
+        uploaded_val_csv = vc2.file_uploader(
+            "Saha Ölçümü CSV Dosyası Yükle (dugum_adi / mesafe_m, olculen_rssi_dbm, opsiyonel olculen_snr_db, olculen_pdr_pct)",
+            type=["csv", "txt"],
+            key="w_val_csv_uploader",
+        )
+
+        val_source_bytes: bytes | str | None = None
+        if uploaded_val_csv is not None:
+            val_source_bytes = uploaded_val_csv.getvalue()
+        elif preview_sample:
+            val_source_bytes = sample_val_csv
+
+        if val_source_bytes is not None:
+            val_res = evaluate_field_validation_csv(val_source_bytes, network_result)
+            if not val_res.get("ok"):
+                st.error(val_res.get("error", "CSV doğrulama hatası."))
+            else:
+                vm1, vm2, vm3, vm4 = st.columns(4)
+                vm1.metric("Eşleşen Ölçüm Noktası", f"{val_res['count']} adet")
+                vm2.metric("RSSI RMSE (Kök Ort. Kare Hata)", f"{val_res['rmse_rssi_db']:.2f} dB")
+                vm3.metric("RSSI MAE (Ort. Mutlak Hata)", f"{val_res['mae_rssi_db']:.2f} dB")
+                vm4.metric("Ortalama Sapma (Bias)", f"{val_res['bias_rssi_db']:+.2f} dB")
+
+                extra_m_parts = []
+                if val_res.get("rmse_snr_db") is not None:
+                    extra_m_parts.append(
+                        f"**SNR Doğrulama:** RMSE = `{val_res['rmse_snr_db']:.2f} dB`, MAE = `{val_res['mae_snr_db']:.2f} dB`"
+                    )
+                if val_res.get("rmse_pdr_pct") is not None:
+                    extra_m_parts.append(
+                        f"**PDR Doğrulama:** RMSE = `%{val_res['rmse_pdr_pct']:.2f}`, MAE = `%{val_res['mae_pdr_pct']:.2f}`"
+                    )
+                if extra_m_parts:
+                    st.info(" | ".join(extra_m_parts))
+
+                vdf = val_res["comparison_df"].sort_values("Mesafe (m)").reset_index(drop=True)
+                fig_val = make_subplots(
+                    rows=1,
+                    cols=2,
+                    subplot_titles=(
+                        "Mesafeye Göre Simülasyon vs. Saha Ölçümü RSSI (dBm)",
+                        "1:1 Doğrulama Grafiği (Tahmin vs. Ölçülen RSSI)",
+                    ),
+                )
+                d_vals = vdf["Mesafe (m)"].to_numpy(dtype=float)
+                p_vals = vdf["Simülasyon RSSI (dBm)"].to_numpy(dtype=float)
+                m_vals = vdf["Ölçülen RSSI (dBm)"].to_numpy(dtype=float)
+                n_lbls = vdf["Nokta / Düğüm"].tolist()
+
+                fig_val.add_trace(
+                    go.Scatter(
+                        x=np.concatenate([d_vals, d_vals[::-1]]),
+                        y=np.concatenate([p_vals + shadowing_sigma_db, (p_vals - shadowing_sigma_db)[::-1]]),
+                        fill="toself",
+                        fillcolor="rgba(37, 99, 235, 0.14)",
+                        line=dict(color="rgba(255,255,255,0)"),
+                        name=f"±1σ Gölgeleme Bandı (±{shadowing_sigma_db:.0f} dB)",
+                    ),
+                    row=1,
+                    col=1,
+                )
+                fig_val.add_trace(
+                    go.Scatter(
+                        x=d_vals,
+                        y=p_vals,
+                        mode="lines+markers",
+                        line=dict(color="#1D4ED8", width=2.3),
+                        marker=dict(size=8),
+                        text=n_lbls,
+                        name="Simülasyon Tahmini (dBm)",
+                    ),
+                    row=1,
+                    col=1,
+                )
+                fig_val.add_trace(
+                    go.Scatter(
+                        x=d_vals,
+                        y=m_vals,
+                        mode="markers+lines",
+                        line=dict(color="#DC2626", width=1.6, dash="dot"),
+                        marker=dict(size=10, symbol="diamond", color="#DC2626"),
+                        text=n_lbls,
+                        name="Gerçek Saha Ölçümü (dBm)",
+                    ),
+                    row=1,
+                    col=1,
+                )
+
+                lo_xy = float(min(np.min(p_vals), np.min(m_vals)) - 5.0)
+                hi_xy = float(max(np.max(p_vals), np.max(m_vals)) + 5.0)
+                fig_val.add_trace(
+                    go.Scatter(
+                        x=[lo_xy, hi_xy],
+                        y=[lo_xy, hi_xy],
+                        mode="lines",
+                        line=dict(color="#16A34A", width=1.8, dash="dash"),
+                        name="İdeal Eşleşme (y = x)",
+                    ),
+                    row=1,
+                    col=2,
+                )
+                fig_val.add_trace(
+                    go.Scatter(
+                        x=p_vals,
+                        y=m_vals,
+                        mode="markers+text",
+                        text=n_lbls,
+                        textposition="top center",
+                        marker=dict(size=10, color="#0F172A"),
+                        name="Düğüm / Ölçüm Noktaları",
+                    ),
+                    row=1,
+                    col=2,
+                )
+                fig_val.update_xaxes(title_text="Mesafe (m)", row=1, col=1)
+                fig_val.update_yaxes(title_text="RSSI (dBm)", row=1, col=1)
+                fig_val.update_xaxes(title_text="Simülasyon RSSI (dBm)", range=[lo_xy, hi_xy], row=1, col=2)
+                fig_val.update_yaxes(title_text="Ölçülen RSSI (dBm)", range=[lo_xy, hi_xy], row=1, col=2)
+                fig_val.update_layout(template="plotly_white", height=420)
+                st.plotly_chart(fig_val, use_container_width=True)
+
+                st.dataframe(val_res["comparison_df"], use_container_width=True, hide_index=True)
+                st.download_button(
+                    "Kıyaslama Sonuç Tablosunu CSV İndir",
+                    data=val_res["comparison_df"].to_csv(index=False, encoding="utf-8-sig").encode("utf-8-sig"),
+                    file_name="saha_dogrulama_sonuclari.csv",
+                    mime="text/csv",
+                )
+        else:
+            st.info(
+                "Henüz saha ölçüm CSV dosyası yüklenmedi. Sol üstten **Örnek Saha Ölçüm CSV Şablonu İndir** butonunu "
+                "kullanarak şablonu indirebilir veya **Örnek şablon verisiyle canlı önizle** kutusunu işaretleyebilirsiniz."
+            )
+
+        st.divider()
+        st.caption(
+            "**Faz 2 (BAP Donanım Aşaması):**\n"
+            "Gerçek donanım temin edildiğinde canlı USB Seri Port / MQTT telemetri akışı bu sekmeye bağlanacaktır."
         )
 
 

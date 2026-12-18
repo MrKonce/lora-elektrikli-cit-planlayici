@@ -1,4 +1,0 @@
-﻿Düğüm,Mesafe (m),Azimut (°),Yön,Kot Farkı Δh (m),Fresnel Açıklığı (%),Tek Atlama SF,Tek Atlama RSSI (dBm),Tek Atlama SNR (dB),Tek Atlama Marj (dB),Tek Atlama PDR (%),Aktif Rota,Aktif SF,Aktif Marj (dB),Aktif PDR (%),Günlük Enerji (mAh/gün),12V Akü Etkisi (%/gün),Durum
-Tarla 1,998.7,186.4,G,-5.0,28.7,SF9,-116.31,0.72,12.81,99.9,Tek Atlama (Doğrudan),SF9,12.81,99.9,3.12,0.014,İş Görür / Güvenli (Periyodik Veri İçin Yeterli)
-Tarla 2,1637.5,128.8,GD,-2.0,-20.9,SF11,-128.37,-11.34,6.24,93.6,Çoklu Atlama (Tarla 3),SF10,12.3,99.8,3.22,0.014,İş Görür / Güvenli (Periyodik Veri İçin Yeterli)
-Tarla 3,670.5,129.4,GD,-5.0,-59.7,SF10,-119.76,-2.73,12.36,99.9,Tek Atlama (Doğrudan),SF10,12.36,99.9,7.69,0.034,İş Görür / Güvenli (Periyodik Veri İçin Yeterli)
