@@ -875,6 +875,56 @@ def _parse_building_levels(tags: dict[str, Any]) -> float | None:
         return None
 
 
+def _score_clutter_metrics(
+    bldg_hits: int,
+    urban_lu_hits: int,
+    commercial_hits: int,
+    tree_hits: int,
+    waterway_hits: int,
+    farm_hits: int,
+    area_km2: float,
+) -> dict[str, Any]:
+    eff_area_km2 = max(1e-6, float(area_km2))
+    bldg_per_km2 = bldg_hits / eff_area_km2
+    if bldg_hits > 0:
+        bldg_score = min(74.0, 82.0 * ((bldg_per_km2 / (bldg_per_km2 + 280.0)) ** 1.35))
+    else:
+        bldg_score = 0.0
+
+    if bldg_hits < 15 and urban_lu_hits > 0 and farm_hits == 0:
+        urban_lu_score = min(48.0, 25.0 + urban_lu_hits * 6.0 + commercial_hits * 7.0)
+    elif bldg_per_km2 >= 250.0:
+        urban_lu_score = min(14.0, urban_lu_hits * 3.5 + commercial_hits * 4.5)
+    else:
+        urban_lu_score = min(5.0, urban_lu_hits * 1.5 + commercial_hits * 2.0)
+
+    tree_score = min(28.0, tree_hits * 2.5)
+    waterway_score = min(10.0, waterway_hits * 2.0)
+    farm_score = min(4.0, farm_hits * 0.8) if bldg_per_km2 < 50.0 else 0.0
+
+    raw_score = 10.0 + bldg_score + urban_lu_score + tree_score + waterway_score + farm_score
+    if bldg_hits == 0 and urban_lu_hits == 0 and tree_hits == 0 and waterway_hits == 0:
+        raw_score = 10.0 if farm_hits > 0 else 15.0
+
+    clutter_pct_exact = int(max(10, min(90, round(raw_score / 5.0) * 5)))
+    clutter_pct_step10 = int(max(10, min(90, round(clutter_pct_exact / 10.0) * 10)))
+    n_exp = round(2.5 + 0.9 * (clutter_pct_step10 / 100.0), 2)
+    clutter_loss_db = round(min(18.0 * (clutter_pct_step10 / 100.0), 3.6), 2)
+    zone_label = (
+        "Yoğun Şehir İçi"
+        if clutter_pct_step10 >= 60
+        else ("Yarı Kentsel / Ağaçlık" if clutter_pct_step10 >= 35 else "Kırsal / Açık Tarım")
+    )
+    return {
+        "bldg_per_km2": bldg_per_km2,
+        "clutter_pct_step10": clutter_pct_step10,
+        "clutter_pct_exact": clutter_pct_exact,
+        "n_exp": n_exp,
+        "clutter_loss_db": clutter_loss_db,
+        "zone_label": zone_label,
+    }
+
+
 @_cache_data(ttl=3600, show_spinner=False)
 def _cached_clutter_overpass(
     gw_lat: float,
@@ -968,6 +1018,27 @@ out 600;"""
         area_m2 = math.pi * 600.0 * 600.0
     area_km2 = max(0.10, area_m2 / 1_000_000.0)
 
+    cached_elem_geoms: list[tuple[Any, str, bool, float | None]] = []
+    for elem in elements:
+        tags = elem.get("tags", {})
+        if not tags:
+            continue
+        geom = _extract_element_geometry_local(elem, ref_lat, ref_lon)
+        if geom is None:
+            continue
+        nat = tags.get("natural", "")
+        lu = tags.get("landuse", "")
+        if "building" in tags:
+            cached_elem_geoms.append((geom, "building", False, _parse_building_levels(tags)))
+        elif lu in {"residential", "commercial", "retail", "industrial"}:
+            cached_elem_geoms.append((geom, "urban_lu", lu in {"commercial", "retail"}, None))
+        elif "waterway" in tags:
+            cached_elem_geoms.append((geom, "waterway", False, None))
+        elif nat in {"wood", "tree_row", "scrub", "tree"} or lu in {"forest", "orchard"}:
+            cached_elem_geoms.append((geom, "tree", False, None))
+        elif lu == "farmland":
+            cached_elem_geoms.append((geom, "farm", False, None))
+
     tree_hits = 0
     bldg_hits = 0
     urban_lu_hits = 0
@@ -976,64 +1047,87 @@ out 600;"""
     waterway_hits = 0
     building_levels_samples: list[float] = []
 
-    for elem in elements:
-        tags = elem.get("tags", {})
-        if not tags:
-            continue
-        geom = _extract_element_geometry_local(elem, ref_lat, ref_lon)
-        if geom is None:
-            continue
+    for geom, kind, is_comm, lv in cached_elem_geoms:
         if not study_geom.intersects(geom):
             continue
-
-        nat = tags.get("natural", "")
-        lu = tags.get("landuse", "")
-        if "building" in tags:
+        if kind == "building":
             bldg_hits += 1
-            lv = _parse_building_levels(tags)
             if lv is not None:
                 building_levels_samples.append(lv)
-        elif lu in {"residential", "commercial", "retail", "industrial"}:
+        elif kind == "urban_lu":
             urban_lu_hits += 1
-            if lu in {"commercial", "retail"}:
+            if is_comm:
                 commercial_hits += 1
-        elif "waterway" in tags:
+        elif kind == "waterway":
             waterway_hits += 1
-        elif nat in {"wood", "tree_row", "scrub", "tree"} or lu in {"forest", "orchard"}:
+        elif kind == "tree":
             tree_hits += 1
-        elif lu == "farmland":
+        elif kind == "farm":
             farm_hits += 1
 
-    bldg_per_km2 = bldg_hits / area_km2
-    if bldg_hits > 0:
-        bldg_score = min(74.0, 82.0 * ((bldg_per_km2 / (bldg_per_km2 + 280.0)) ** 1.35))
-    else:
-        bldg_score = 0.0
-
-    if bldg_hits < 15 and urban_lu_hits > 0 and farm_hits == 0:
-        urban_lu_score = min(48.0, 25.0 + urban_lu_hits * 6.0 + commercial_hits * 7.0)
-    elif bldg_per_km2 >= 250.0:
-        urban_lu_score = min(14.0, urban_lu_hits * 3.5 + commercial_hits * 4.5)
-    else:
-        urban_lu_score = min(5.0, urban_lu_hits * 1.5 + commercial_hits * 2.0)
-
-    tree_score = min(28.0, tree_hits * 2.5)
-    waterway_score = min(10.0, waterway_hits * 2.0)
-    farm_score = min(4.0, farm_hits * 0.8) if bldg_per_km2 < 50.0 else 0.0
-
-    raw_score = 10.0 + bldg_score + urban_lu_score + tree_score + waterway_score + farm_score
-    if bldg_hits == 0 and urban_lu_hits == 0 and tree_hits == 0 and waterway_hits == 0:
-        raw_score = 10.0 if farm_hits > 0 else 15.0
-
-    clutter_pct = int(max(10, min(90, round(raw_score / 5.0) * 5)))
-    clutter_pct_step10 = int(max(10, min(90, round(clutter_pct / 10.0) * 10)))
-    n_exp = round(2.5 + 0.9 * (clutter_pct_step10 / 100.0), 2)
-    clutter_loss_db = round(18.0 * (clutter_pct_step10 / 100.0), 1)
-
-    zone_tag = (
-        "Yoğun Şehir İçi" if clutter_pct_step10 >= 60
-        else ("Yarı Kentsel / Ağaçlık" if clutter_pct_step10 >= 35 else "Kırsal / Açık Tarım")
+    global_metrics = _score_clutter_metrics(
+        bldg_hits=bldg_hits,
+        urban_lu_hits=urban_lu_hits,
+        commercial_hits=commercial_hits,
+        tree_hits=tree_hits,
+        waterway_hits=waterway_hits,
+        farm_hits=farm_hits,
+        area_km2=area_km2,
     )
+    bldg_per_km2 = global_metrics["bldg_per_km2"]
+    clutter_pct = global_metrics["clutter_pct_exact"]
+    clutter_pct_step10 = global_metrics["clutter_pct_step10"]
+    n_exp = global_metrics["n_exp"]
+    clutter_loss_db = global_metrics["clutter_loss_db"]
+    zone_tag = global_metrics["zone_label"]
+
+    node_corridors: list[dict[str, Any]] = []
+    if nodes:
+        for i, n in enumerate(nodes):
+            xn, yn = latlon_to_local_m(n["lat"], n["lon"], ref_lat, ref_lon)
+            node_geom = build_corridor_polygon_local_m(
+                gw_lat, gw_lon, n["lat"], n["lon"], ref_lat, ref_lon, half_width_m=60.0
+            ).union(Point(xn, yn).buffer(120.0))
+            node_area_km2 = max(0.05, float(node_geom.area) / 1_000_000.0)
+            nb = nu = nc = nt = nw = nf = 0
+            for geom, kind, is_comm, _ in cached_elem_geoms:
+                if not node_geom.intersects(geom):
+                    continue
+                if kind == "building":
+                    nb += 1
+                elif kind == "urban_lu":
+                    nu += 1
+                    if is_comm:
+                        nc += 1
+                elif kind == "waterway":
+                    nw += 1
+                elif kind == "tree":
+                    nt += 1
+                elif kind == "farm":
+                    nf += 1
+            nm = _score_clutter_metrics(
+                bldg_hits=nb,
+                urban_lu_hits=nu,
+                commercial_hits=nc,
+                tree_hits=nt,
+                waterway_hits=nw,
+                farm_hits=nf,
+                area_km2=node_area_km2,
+            )
+            node_corridors.append(
+                {
+                    "index": i,
+                    "lat": n["lat"],
+                    "lon": n["lon"],
+                    "clutter_pct": nm["clutter_pct_step10"],
+                    "clutter_pct_exact": nm["clutter_pct_exact"],
+                    "n_exp": nm["n_exp"],
+                    "clutter_loss_db": nm["clutter_loss_db"],
+                    "zone_label": nm["zone_label"],
+                    "bldg_hits": nb,
+                    "tree_hits": nt,
+                }
+            )
     scope_short = f"Ev + {len(nodes)} tarla" if nodes else "Ev çevresi (600 m)"
 
     high_bldg_density = bool(clutter_pct_step10 >= 60 or bldg_per_km2 >= 250.0)
@@ -1077,6 +1171,7 @@ out 600;"""
             "farmland": farm_hits,
             "waterway": waterway_hits,
         },
+        "node_corridors": node_corridors,
         "message": (
             f"Overpass ({used_endpoint}) analizi [{zone_tag} | Kapsam: {scope_short}, {area_km2:.2f} km²]: "
             f"{bldg_hits} bina ({bldg_per_km2:.0f}/km²{lvl_note}), {urban_lu_hits} yerleşim/ticari alan, "
@@ -1116,15 +1211,34 @@ def estimate_clutter_overpass(
     ckey = _overpass_cache_key(gw_lat, gw_lon, nodes_key)
     geo_disk = _get_geo_cache()
 
+    def _attach_node_meta(res_dict: dict[str, Any]) -> dict[str, Any]:
+        out_d = dict(res_dict)
+        raw_corrs = out_d.get("node_corridors")
+        if not isinstance(raw_corrs, list):
+            out_d["node_corridors"] = []
+            return out_d
+        enriched: list[dict[str, Any]] = []
+        src_nodes = nodes or []
+        for idx, c_item in enumerate(raw_corrs):
+            cd = dict(c_item)
+            if idx < len(src_nodes):
+                if "id" in src_nodes[idx]:
+                    cd["id"] = src_nodes[idx]["id"]
+                if "name" in src_nodes[idx]:
+                    cd["name"] = src_nodes[idx]["name"]
+            enriched.append(cd)
+        out_d["node_corridors"] = enriched
+        return out_d
+
     try:
         live_res = _cached_clutter_overpass(gw_lat, gw_lon, nodes_key, timeout=float(timeout))
         geo_disk["overpass"][ckey] = dict(live_res)
         _flush_geo_cache()
-        return live_res
+        return _attach_node_meta(live_res)
     except Exception as exc:
         cached_ov = geo_disk["overpass"].get(ckey)
         if isinstance(cached_ov, dict) and cached_ov.get("ok") and cached_ov.get("clutter_pct") is not None:
-            out_cached = dict(cached_ov)
+            out_cached = _attach_node_meta(cached_ov)
             out_cached["is_cached"] = True
             ts_txt = out_cached.get("updated_at", "kayıtlı")
             out_cached["message"] = f"[Önbellek — {ts_txt}] {cached_ov.get('message', '')}"
@@ -1145,6 +1259,7 @@ def estimate_clutter_overpass(
             "scan_area_km2": bbox_info["bbox_area_km2"],
             "scope_summary": bbox_info["scope_summary"],
             "counts": {"tree": 0, "building": 0, "urban_landuse": 0, "farmland": 0, "waterway": 0},
+            "node_corridors": [],
             "endpoint": None,
             "message": (
                 f"Tüm Overpass OSM sunucuları yanıt veremedi ({last_reason}) ve bu saha için kayıtlı "

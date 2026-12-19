@@ -396,6 +396,7 @@ def _apply_profile_to_state(prof: dict[str, Any]) -> None:
     clutter_val = int(max(0, min(100, round(float(prof.get("clutter_pct", 20)) / 5.0) * 5)))
     st.session_state.clutter_pct = clutter_val
     st.session_state.w_clutter_pct = clutter_val
+    st.session_state.w_use_per_link_clutter = bool(prof.get("use_per_link_clutter", False))
     st.session_state.w_crop_height_m = float(max(0.0, min(2.5, float(prof.get("crop_height_m", 0.0)))))
     is_urban_prof = st.session_state.w_crop_code == "SEHIR"
     raw_bh = float(prof.get("building_height_m", 9.6 if is_urban_prof else 0.0))
@@ -781,6 +782,7 @@ def _init_session_state() -> None:
         "w_season_mode": "Takvim & Uydu Otomatik (Güncel)",
         "last_season_mode": "Takvim & Uydu Otomatik (Güncel)",
         "w_clutter_pct": 20,
+        "w_use_per_link_clutter": False,
         "w_clutter_guide_pick": CLUTTER_GUIDE_PRESETS_TR[0][0],
         "w_crop_height_m": 0.0,
         "w_building_height_m": 0.0,
@@ -1726,6 +1728,18 @@ def main() -> None:
             help="%0: n=2.5, +0 dB | %100: n=3.4, +18 dB ITU-R P.833 / Weissberger zayıflama",
         )
         st.session_state.clutter_pct = clutter_pct
+        ov_node_corridors = (
+            st.session_state.overpass_info.get("node_corridors")
+            if isinstance(st.session_state.overpass_info, dict)
+            else None
+        ) or []
+        use_per_link_clutter = st.checkbox(
+            "Düğüm bazlı hat koridoru yoğunluğu (OSM)",
+            key="w_use_per_link_clutter",
+            help="OSM Overpass sonucu mevcut olduğunda her düğümün kendi Ev↔Tarla hat koridorundaki yoğunluğunu (%clutter) bağımsız olarak uygular.",
+        )
+        if use_per_link_clutter and not ov_node_corridors:
+            st.caption("ℹ️ Hat koridoru verisi için üstteki **🛰️ Güncel Uydu + Overpass Çek** butonunu çalıştırın (şimdilik genel yoğunluk kullanılıyor).")
 
         st.selectbox(
             "🧭 Tahmini Yoğunluk Rehberi (Hızlı Seçim)",
@@ -1848,6 +1862,25 @@ def main() -> None:
     wet_loss_db = compute_wet_foliage_loss_db(weather["rh_pct"], weather["precip_mm"], ndvi=s2_ndvi)
     n_s = calculate_ns_itu_p453(weather["temp_c"], weather["rh_pct"], weather["pressure_hpa"])
 
+    node_clutter_map: dict[int, float] = {}
+    if use_per_link_clutter and ov_node_corridors:
+        corr_by_id = {
+            int(c["id"]): float(c["clutter_pct"])
+            for c in ov_node_corridors
+            if isinstance(c, dict) and "id" in c and c.get("clutter_pct") is not None
+        }
+        for idx, nd in enumerate(st.session_state.nodes):
+            nid = int(nd["id"])
+            if nid in corr_by_id:
+                node_clutter_map[nid] = corr_by_id[nid]
+            elif (
+                idx < len(ov_node_corridors)
+                and isinstance(ov_node_corridors[idx], dict)
+                and ov_node_corridors[idx].get("clutter_pct") is not None
+            ):
+                node_clutter_map[nid] = float(ov_node_corridors[idx]["clutter_pct"])
+    per_link_clutter_active = bool(use_per_link_clutter and node_clutter_map)
+
     params = {
         "weather_extra_loss_db": wet_loss_db if use_weather else 0.0,
         "module_key": module_key,
@@ -1869,6 +1902,9 @@ def main() -> None:
         "packet_interval_min": packet_interval_min,
         "alarm_attempts": alarm_attempts,
     }
+    if per_link_clutter_active:
+        params["use_per_link_clutter"] = True
+        params["node_clutter_map"] = node_clutter_map
 
     network_result = evaluate_network(
         st.session_state.gateway,
@@ -2220,7 +2256,16 @@ def main() -> None:
 
         st.subheader("Düğüm Mesafe, Azimut ve RF Özet Tablosu")
         if network_result["nodes"]:
-            st.dataframe(tables["tablo1_dugum_rf_ozet.csv"], use_container_width=True, hide_index=True)
+            rf_summary_df = tables["tablo1_dugum_rf_ozet.csv"]
+            if per_link_clutter_active:
+                rf_summary_df = rf_summary_df.copy()
+                corridor_vals = [
+                    int(round(float(r.get("effective_clutter_pct", clutter_pct))))
+                    for r in network_result["nodes"]
+                ]
+                ins_pos = 2 if "Anten Boyu (m)" in rf_summary_df.columns else 1
+                rf_summary_df.insert(ins_pos, "Koridor %", corridor_vals)
+            st.dataframe(rf_summary_df, use_container_width=True, hide_index=True)
         else:
             st.info("Şu an Serbest Saha (Boş) modundasınız. Haritaya tıklayarak ilk tarlanızı ekleyin veya üstten Rastgele/Referans senaryo seçin.")
 
@@ -2403,13 +2448,13 @@ def main() -> None:
             res_spring = evaluate_network(
                 st.session_state.gateway,
                 raw_nodes,
-                dict(params, crop_height_m=0.0, clutter_pct=min(clutter_pct, 20)),
+                dict(params, crop_height_m=0.0, clutter_pct=min(clutter_pct, 20), use_per_link_clutter=False),
                 elevation_cache=st.session_state.elevation_cache,
             )
             res_summer = evaluate_network(
                 st.session_state.gateway,
                 raw_nodes,
-                dict(params, crop_height_m=2.0, clutter_pct=min(100, max(40, clutter_pct + 20))),
+                dict(params, crop_height_m=2.0, clutter_pct=min(100, max(40, clutter_pct + 20)), use_per_link_clutter=False),
                 elevation_cache=st.session_state.elevation_cache,
             )
 

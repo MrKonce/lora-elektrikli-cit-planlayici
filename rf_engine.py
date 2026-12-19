@@ -903,6 +903,17 @@ def _evaluate_network_impl(
     default_h_node_m = float(params.get("h_node_m", 2.5))
     default_g_node_dbi = float(params.get("g_node_dbi", 2.0))
     clutter_pct = float(params.get("clutter_pct", 20.0))
+    use_per_link_clutter = bool(params.get("use_per_link_clutter", False))
+    raw_clutter_map = params.get("node_clutter_map") or {}
+    if isinstance(raw_clutter_map, dict):
+        node_clutter_map: dict[Any, Any] = raw_clutter_map
+    elif isinstance(raw_clutter_map, (list, tuple)):
+        try:
+            node_clutter_map = dict(raw_clutter_map)
+        except Exception:
+            node_clutter_map = {idx: val for idx, val in enumerate(raw_clutter_map)}
+    else:
+        node_clutter_map = {}
     crop_height_m = float(params.get("crop_height_m", 0.0))
     building_height_m = float(params.get("building_height_m", 0.0))
     offline_mode = bool(params.get("offline_mode", False))
@@ -955,9 +966,27 @@ def _evaluate_network_impl(
     direct_results: dict[int, dict[str, Any]] = {}
     api_any_ok = False
     elev_sources: set[str] = set()
+    all_node_ids = {int(n["id"]) for n in nodes}
+    zero_indexed_clutter_map = (0 in node_clutter_map or "0" in node_clutter_map) and (0 not in all_node_ids)
 
-    for node in nodes:
+    for idx, node in enumerate(nodes):
         nid = int(node["id"])
+        node_clutter_pct = clutter_pct
+        if use_per_link_clutter and node_clutter_map:
+            if zero_indexed_clutter_map:
+                raw_cval = node_clutter_map.get(idx, node_clutter_map.get(str(idx)))
+            else:
+                raw_cval = node_clutter_map.get(
+                    nid,
+                    node_clutter_map.get(str(nid), node_clutter_map.get(node.get("name"))),
+                )
+            if raw_cval is not None and not isinstance(raw_cval, bool):
+                try:
+                    f_cval = float(raw_cval)
+                    if math.isfinite(f_cval):
+                        node_clutter_pct = float(np.clip(f_cval, 0.0, 100.0))
+                except (TypeError, ValueError):
+                    pass
         node_h_m = get_node_h_m(node, default_h_node_m)
         node_g_dbi = get_node_g_dbi(node, default_g_node_dbi)
         dist_m = haversine_distance_m(gateway["lat"], gateway["lon"], node["lat"], node["lon"])
@@ -999,7 +1028,7 @@ def _evaluate_network_impl(
             g_rx_dbi=g_gw_dbi,
             h_tx_m=node_h_m,
             h_rx_m=h_gw_m,
-            clutter_pct=clutter_pct,
+            clutter_pct=node_clutter_pct,
             crop_height_m=crop_height_m,
             extra_loss_db=weather_loss_db,
             random_seed=RANDOM_SEED + nid,
@@ -1014,6 +1043,7 @@ def _evaluate_network_impl(
             "node": node,
             "h_node_m": node_h_m,
             "g_node_dbi": node_g_dbi,
+            "effective_clutter_pct": round(node_clutter_pct, 2),
             "dist_m": round(dist_m, 1),
             "azimuth_deg": round(az_deg, 1),
             "compass_tr": azimuth_to_compass_tr(az_deg),
@@ -1104,6 +1134,11 @@ def _evaluate_network_impl(
                 crop_height_m=crop_height_m,
                 building_height_m=building_height_m,
             )
+            hop_clutter_pct = (
+                round(0.5 * (float(d_info["effective_clutter_pct"]) + float(r_info["effective_clutter_pct"])), 2)
+                if use_per_link_clutter
+                else clutter_pct
+            )
             hop_sim = simulate_link(
                 dist_m=hop_dist_m,
                 fresnel_info=hop_fresnel,
@@ -1112,7 +1147,7 @@ def _evaluate_network_impl(
                 g_rx_dbi=relay_g_dbi,
                 h_tx_m=node_h_m,
                 h_rx_m=relay_h_m,
-                clutter_pct=clutter_pct,
+                clutter_pct=hop_clutter_pct,
                 crop_height_m=crop_height_m,
                 extra_loss_db=weather_loss_db,
                 random_seed=RANDOM_SEED + nid * 100 + rid,
@@ -1300,6 +1335,7 @@ def _evaluate_network_impl(
                 "lon": node["lon"],
                 "h_node_m": d_info["h_node_m"],
                 "g_node_dbi": d_info["g_node_dbi"],
+                "effective_clutter_pct": d_info["effective_clutter_pct"],
                 "is_relay_flag": bool(node.get("is_relay")),
                 "is_acting_relay": is_acting_relay,
                 "relay_children": relay_children_map.get(nid, 0),
@@ -1444,6 +1480,18 @@ def evaluate_network(
         )
         for idx, n in enumerate(nodes, start=1)
     )
+    use_plc = bool(params.get("use_per_link_clutter", False))
+    raw_ncm = params.get("node_clutter_map") or {}
+    ncm_items: list[tuple[str, float]] = []
+    if use_plc and isinstance(raw_ncm, dict):
+        for k, v in raw_ncm.items():
+            if v is not None and not isinstance(v, bool):
+                try:
+                    fv = float(v)
+                    if math.isfinite(fv):
+                        ncm_items.append((str(k), round(fv, 2)))
+                except (TypeError, ValueError):
+                    pass
     params_key = (
         ("module_key", str(params.get("module_key", "E32_14DBM"))),
         ("h_gw_m", round(float(params.get("h_gw_m", 6.0)), 2)),
@@ -1451,6 +1499,8 @@ def evaluate_network(
         ("h_node_m", round(default_h, 2)),
         ("g_node_dbi", round(default_g, 2)),
         ("clutter_pct", round(float(params.get("clutter_pct", 20.0)), 2)),
+        ("use_per_link_clutter", use_plc),
+        ("node_clutter_map", tuple(sorted(ncm_items))),
         ("crop_height_m", round(float(params.get("crop_height_m", 0.0)), 3)),
         ("building_height_m", round(float(params.get("building_height_m", 0.0)), 2)),
         ("offline_mode", bool(params.get("offline_mode", False))),

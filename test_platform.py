@@ -24,6 +24,7 @@ from profile_manager import delete_profile, ensure_default_profiles, list_profil
 from geo_services import (
     CROP_PROFILES_TR,
     GEO_CACHE_FILE,
+    _score_clutter_metrics,
     build_random_scenario,
     build_reference_scenario,
     calculate_azimuth_deg,
@@ -158,7 +159,14 @@ def run_all_tests() -> None:
 
     # 8. Overpass (waterway dahil) + Sentinel-2 L2A + Canlı FX + KML/GeoJSON Parsel testleri
     ov_res = estimate_clutter_overpass(gw, nodes)
-    assert "clutter_pct" in ov_res and "waterway" in ov_res["counts"]
+    assert "clutter_pct" in ov_res and "waterway" in ov_res["counts"] and "node_corridors" in ov_res
+    assert isinstance(ov_res["node_corridors"], list)
+    if ov_res["ok"] and not ov_res.get("is_cached"):
+        assert len(ov_res["node_corridors"]) == len(nodes)
+        assert ov_res["clutter_loss_db"] <= 3.6
+        for nc in ov_res["node_corridors"]:
+            for req_k in ("clutter_pct", "n_exp", "zone_label", "bldg_hits", "tree_hits"):
+                assert req_k in nc
     s2_res = fetch_recent_sentinel2_imagery_and_ndvi(gw, nodes, target_date=datetime.date(2026, 12, 10))
     assert "ok" in s2_res and "message" in s2_res
     fx_res = fetch_usd_try_rate()
@@ -316,6 +324,7 @@ def run_all_tests() -> None:
     test_phase1_and_phase2_upgrades(kendi, paper_params, paper_res)
     test_ui_callbacks()
     test_makale_v10_regression()
+    test_per_link_corridor_clutter()
     print("TUM DOGRULAMA TESTLERI BASARIYLA GECTI!")
 
 
@@ -332,7 +341,7 @@ def test_phase1_and_phase2_upgrades(
 
     # 1.2 Overpass başarısızlığında sessiz %20'ye düşmeme kontrolü (önbellekte olmayan okyanus koordinatı + 1ms timeout)
     ov_fail = estimate_clutter_overpass({"lat": 12.3456, "lon": -45.6789}, [], timeout=0.001)
-    assert ov_fail["ok"] is False and ov_fail["clutter_pct"] is None
+    assert ov_fail["ok"] is False and ov_fail["clutter_pct"] is None and ov_fail["node_corridors"] == []
 
     # 2.1 SX1262 (E22-900T22D) & RFM95W modülleri, Yönlü Yagi antenler ve ETSI EN 300 220 kontrolü
     for mk in ("E22_14DBM", "E22_22DBM", "RFM95W_14DBM", "RFM95W_20DBM"):
@@ -438,6 +447,7 @@ def test_ui_callbacks() -> None:
         assert st.session_state.new_prof_name_box == ""
         assert st.session_state.w_analysis_date == today
         assert st.session_state.w_season_mode == "Takvim & Uydu Otomatik (Güncel)"
+        assert st.session_state.w_use_per_link_clutter is False
 
         # 1) "📅 Bugün" butonu eski profil tarihini bugüne çekmeli
         st.session_state.w_analysis_date = datetime.date(2026, 7, 20)
@@ -601,6 +611,49 @@ def test_makale_v10_regression() -> None:
     assert len(tablo3) == 6, "Tablo 3 SF7-SF12 (6 satır) içermeli."
     assert not tablo4.empty and "Baz USD ($)" in tablo4.columns and "Toplam Tutar (TL)" in tablo4.columns
     print("  Makale v10 Regresyon Doğrulaması: BASARILI (725/950/700/1700 m, SF11+SF10, 989.19 ms, Tablo 3 & 4 uyumlu)")
+
+
+def test_per_link_corridor_clutter() -> None:
+    """14. Düğüm Bazlı Hat Koridoru OSM Yoğunluğu (use_per_link_clutter & _score_clutter_metrics) birim testi."""
+    m_low = _score_clutter_metrics(0, 0, 0, 0, 0, 3, 0.20)
+    m_high = _score_clutter_metrics(180, 4, 2, 5, 0, 0, 0.20)
+    assert m_low["clutter_pct_step10"] == 10 and abs(m_low["clutter_loss_db"] - 1.8) < 1e-6
+    assert m_high["clutter_pct_step10"] >= 60 and abs(m_high["clutter_loss_db"] - 3.6) < 1e-6
+
+    gw, nodes = build_reference_scenario(41.2150, 27.5150)
+    base_p = {
+        "module_key": "E32_14DBM",
+        "h_gw_m": 7.0,
+        "g_gw_dbi": 3,
+        "h_node_m": 2.5,
+        "g_node_dbi": 2,
+        "clutter_pct": 30.0,
+        "crop_height_m": 1.0,
+        "offline_mode": True,
+        "manual_delta_h": 0.0,
+        "failover_mode": False,
+    }
+    cmap = {1: 60.0, 4: 10.0}
+
+    res_legacy = evaluate_network(gw, nodes, base_p)
+    res_off = evaluate_network(gw, nodes, dict(base_p, use_per_link_clutter=False, node_clutter_map=cmap))
+    for r_leg, r_off in zip(res_legacy["nodes"], res_off["nodes"]):
+        assert r_off["effective_clutter_pct"] == 30.0
+        assert r_leg["direct_sim"]["path_loss_db"] == r_off["direct_sim"]["path_loss_db"]
+        assert r_leg["direct_sim"]["rssi_mean_dbm"] == r_off["direct_sim"]["rssi_mean_dbm"]
+        assert r_leg["route"]["active_margin_db"] == r_off["route"]["active_margin_db"]
+
+    res_on = evaluate_network(gw, nodes, dict(base_p, use_per_link_clutter=True, node_clutter_map=cmap))
+    t1_leg, t2_leg, _, t4_leg = res_legacy["nodes"]
+    t1_on, t2_on, _, t4_on = res_on["nodes"]
+
+    assert t1_on["effective_clutter_pct"] == 60.0
+    assert t2_on["effective_clutter_pct"] == 30.0
+    assert t4_on["effective_clutter_pct"] == 10.0
+    assert t1_on["direct_sim"]["path_loss_db"] > t1_leg["direct_sim"]["path_loss_db"]
+    assert t4_on["direct_sim"]["path_loss_db"] < t4_leg["direct_sim"]["path_loss_db"]
+    assert t2_on["direct_sim"]["path_loss_db"] == t2_leg["direct_sim"]["path_loss_db"]
+    print("  Düğüm Bazlı Hat Koridoru Yoğunluğu Testi: BASARILI (T1=%60 yüksek kayıp, T4=%10 düşük kayıp, False=legacy)")
 
 
 if __name__ == "__main__":
