@@ -21,6 +21,22 @@
   - **P2P Modu:** Ev tanımlamadan doğrudan iki nokta (Nokta A ↔ Nokta B) arası RF, Fresnel, kırınım ve Monte Carlo analizi.
 - **6. Saha Doğrulama (Validation) Sekmesi:**
   - Gerçek saha RSSI/SNR/PDR ölçümlerini CSV ile yükleyip simülasyonla kıyaslama (RMSE, MAE, Bias metrikleri).
+- **Kalibre Edilmiş RF Motoru (d2a2ada / f42e88b):** 3.6 dB clutter sabit kayıp tavanı, 1.5 dB kablo/konnektör kaybı, canlı Sentinel-2 NDVI → ıslak bitki örtüsü kaybı bağlantısı, iyileştirilmiş 1. Fresnel kırınım geçişi ve düz açık araziler için opsiyonel Two-Ray yer yansıması.
+- **Düğüm Bazlı Hat Koridoru OSM Yoğunluğu (f42e88b):** Ekstra Overpass API çağrısı yapmadan her Ev–Tarla hattının kendi 60 m koridorundaki bina/ağaç yoğunluğunu ayrı hesaplar (`node_corridors`) ve özet tabloda `Koridor %` sütunuyla gösterir.
+
+## Açık Saha Doğrulama Özeti (5 Bağımsız Veri Seti)
+
+4/4 zaman eşleştirmeli doğrulama özeti (commit `f42e88b`):
+
+| Veri Seti | Frekans / Ortam | Nokta | n (Ölç. vs Sim.) | n Uyumu | RMSE (dB) | Bias (dB) | Doğruluk | Bağlantı Kararı |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Antwerp 2019 | 868 MHz, Şehir | 10 | 3.32 vs 3.31 | %99.7 | 7.70 | -5.23 | %94.5 | 10/10 (%100) |
+| Bushehr 2022 | 868 MHz, Liman | 15 | 2.50 vs 2.94 | %82.4 | 18.78 | -17.71 | %77.8 | 15/15 (%100) |
+| Castelldefels 2025 | 868 MHz, Kampüs | 11 | 3.04 vs 3.31 | %91.1 | 14.47 | -12.73 | %87.9 | 11/11 (%100) |
+| Fatec Pompeia 2026 | 915 MHz*, Tarım | 33 | 2.94 vs 2.68 | %91.8 | 10.59 | -3.91 | %88.7 | 33/33 (%100) |
+| IoT4Cows 2021 | 904.7 MHz*, İnek Tasması Sınır Testi | 15 | — | — | — | — | — | Hayvan gövdesi soğurması (10–18 dB) nedeniyle sabit direk kapsam sınırı doğrulaması |
+
+4 sabit düğümlü testte ortalama %91.3 n uyumu, %87.2 RSSI doğruluğu ve 69/69 (%100) bağlantı kararı (*868→915 MHz analitik FSPL farkı +0.46 dB).
 
 ## Kurulum
 
@@ -50,11 +66,18 @@ lora_cit_planlayici/
 ├── coverage_map.py         # Radyal 868 MHz kapsama haritası üreticisi
 ├── export_ieee.py          # 300 DPI IEEE grafik ve CSV tablo dışa aktarıcısı
 ├── profile_manager.py      # JSON tabanlı saha profili yöneticisi
-├── test_platform.py        # Otomatik RF, veri hattı, UI ve Makale v10 regresyon testleri
+├── test_platform.py        # Otomatik RF, veri hattı, UI, d2a2ada kalibrasyon ve hat koridoru regresyon testleri
 ├── profiles/               # Hazır ve kullanıcı tanımlı saha profilleri (*.json)
 ├── requirements.txt        # Python bağımlılıkları
 └── LICENSE                 # MIT Lisansı
 ```
+
+## Faz 2 Yol Haritası
+
+- Çoklu bant seçici (868/915/433 MHz)
+- Kıyı/su yüzeyi yayılım modu
+- BAP saha ölçümü ve yerel kalibrasyon
+- Ek özel kayıp (dB) ve hazır senaryo ön ayarları (araç içi, bina içi, hayvan tasması)
 
 ## Lisans
 
