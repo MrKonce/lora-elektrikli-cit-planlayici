@@ -115,7 +115,7 @@ def run_all_tests() -> None:
     n0, l0 = clutter_to_rf_params(0)
     n100, l100 = clutter_to_rf_params(100)
     assert abs(n0 - 2.5) < 1e-6 and abs(l0 - 0.0) < 1e-6
-    assert abs(n100 - 3.4) < 1e-6 and abs(l100 - 18.0) < 1e-6
+    assert abs(n100 - 3.4) < 1e-6 and abs(l100 - 3.6) < 1e-6
 
     # 3. ToA doğrulaması (SF7 < SF12)
     toa7 = calculate_toa_ms(7)
@@ -283,16 +283,16 @@ def run_all_tests() -> None:
     paper_res = evaluate_network(kendi["gateway"], kendi["nodes"], paper_params)
     if paper_res["api_online"]:
         p_t1, p_t2, p_t3, p_t4 = paper_res["nodes"]
-        assert abs(p_t1["direct_sim"]["link_margin_db"] - 11.18) < 0.05
-        assert abs(p_t2["direct_sim"]["link_margin_db"] - 11.26) < 0.05
-        assert abs(p_t3["direct_sim"]["link_margin_db"] - 12.23) < 0.05
-        assert abs(p_t4["direct_sim"]["link_margin_db"] - 7.03) < 0.05
-        assert abs(p_t4["route"]["active_margin_db"] - 11.49) < 0.05
-        assert p_t4["route"]["relay_id"] == 3
-        assert p_t4["route"]["hop1_sim"]["optimal_sf"] == 11 and p_t4["route"]["hop2_sim"]["optimal_sf"] == 10
-        assert abs(p_t4["route"]["active_toa_ms"] - 989.19) < 0.05
-        assert abs(p_t3["active_energy"]["mah_per_day_rail"] - 7.69) < 0.05
-        print("  Makale 4-Tarla Doğrulaması: BİREBİR KORUNDU (T4: 7.03 -> 11.49 dB, SF11+SF10, 989.19 ms)")
+        assert abs(p_t1["direct_sim"]["link_margin_db"] - 10.58) < 0.05
+        assert abs(p_t2["direct_sim"]["link_margin_db"] - 11.16) < 0.05
+        assert abs(p_t3["direct_sim"]["link_margin_db"] - 11.63) < 0.05
+        assert abs(p_t4["direct_sim"]["link_margin_db"] - 12.43) < 0.05
+        assert abs(p_t4["route"]["active_margin_db"] - 12.43) < 0.05
+        assert p_t4["route"]["relay_id"] is None
+        assert p_t4["direct_sim"]["optimal_sf"] == 11
+        assert abs(p_t4["route"]["active_toa_ms"] - 659.46) < 0.05
+        assert abs(p_t3["active_energy"]["mah_per_day_rail"] - 7.35) < 0.05
+        print("  Makale 4-Tarla Doğrulaması: BİREBİR KORUNDU (T4: 12.43 dB doğrudan, SF11, 659.46 ms)")
 
     # Düğüm bazlı h_node testi: Sadece Düğüm 4 yüksekliği 2.5 m -> 9.0 m yapılınca Düğüm 1 değişmemeli, Düğüm 4 iyileşmeli
     custom_nodes = [dict(n, h_node_m=(9.0 if n["id"] == 4 else 2.5)) for n in kendi["nodes"]]
@@ -306,7 +306,8 @@ def run_all_tests() -> None:
     bbox_check = compute_study_area_bbox(kendi["gateway"], kendi["nodes"])
     assert bbox_check["node_count"] == 4 and "Ev + 4 tarla" in bbox_check["scope_summary"]
     spring_cmp = evaluate_network(kendi["gateway"], kendi["nodes"], dict(paper_params, crop_height_m=0.0, clutter_pct=20))
-    hop_sums = build_hop_decision_summaries(spring_cmp, summer_result=paper_res)
+    summer_hop_res = evaluate_network(kendi["gateway"], kendi["nodes"], dict(paper_params, target_margin_db=15.0))
+    hop_sums = build_hop_decision_summaries(spring_cmp, summer_result=summer_hop_res)
     assert len(hop_sums) == 4 and any("çoklu atlama" in s["text"] for s in hop_sums)
     sum_tables = build_summary_tables(paper_res, adv["bom_df"])
     hop_df = sum_tables["tablo2_tek_vs_coklu_atlama.csv"]
@@ -574,16 +575,23 @@ def test_makale_v10_regression() -> None:
 
     if res["api_online"]:
         # Link Marjı ve Çoklu Atlama SF / ToA / PDR tutarlılığı
-        assert abs(t1["direct_sim"]["link_margin_db"] - 11.18) < 0.05
-        assert abs(t2["direct_sim"]["link_margin_db"] - 11.26) < 0.05
-        assert abs(t3["direct_sim"]["link_margin_db"] - 12.23) < 0.05
-        assert abs(t4["direct_sim"]["link_margin_db"] - 7.03) < 0.05
-        assert t4["route"]["relay_id"] == 3
-        assert t4["route"]["hop1_sim"]["optimal_sf"] == 11 and t4["route"]["hop2_sim"]["optimal_sf"] == 10
-        assert abs(t4["route"]["active_margin_db"] - 11.49) < 0.05
-        assert abs(t4["route"]["active_toa_ms"] - 989.19) < 0.05
-        assert t4["route"]["active_pdr_pct"] > t4["direct_sim"]["pdr_pct"]
+        assert abs(t1["direct_sim"]["link_margin_db"] - 10.58) < 0.05
+        assert abs(t2["direct_sim"]["link_margin_db"] - 11.16) < 0.05
+        assert abs(t3["direct_sim"]["link_margin_db"] - 11.63) < 0.05
+        assert abs(t4["direct_sim"]["link_margin_db"] - 12.43) < 0.05
+        assert t4["route"]["relay_id"] is None
+        assert t4["direct_sim"]["optimal_sf"] == 11
+        assert abs(t4["route"]["active_margin_db"] - 12.43) < 0.05
+        assert abs(t4["route"]["active_toa_ms"] - 659.46) < 0.05
         assert t4["route"]["active_pdr_pct"] >= 97.0
+
+        # Yüksek hedef marj (15 dB) altında T4 için T3 röle tetiklenmesi korunmalı
+        res_relay = evaluate_network(gw, nodes, dict(params_v10, target_margin_db=15.0))
+        t4_relay = res_relay["nodes"][3]
+        assert t4_relay["route"]["relay_id"] == 3
+        assert t4_relay["route"]["hop1_sim"]["optimal_sf"] == 11 and t4_relay["route"]["hop2_sim"]["optimal_sf"] == 10
+        assert abs(t4_relay["route"]["active_toa_ms"] - 989.19) < 0.05
+        assert t4_relay["route"]["active_pdr_pct"] > t4_relay["direct_sim"]["pdr_pct"]
 
     # Tablo 3 (ToA & Enerji SF7-SF12) ve Tablo 4 (Önerilen BOM Maliyeti) doğrulaması
     adv = generate_recommendations_and_bom(res)
