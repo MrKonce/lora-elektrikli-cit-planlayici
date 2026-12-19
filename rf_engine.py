@@ -350,11 +350,12 @@ def clutter_to_rf_params(clutter_pct: float) -> tuple[float, float]:
     Bitki/Ağaç/Bina yoğunluğunu (%0–%100) yol kaybı üssüne (n) ve
     ITU-R P.833 / Weissberger ek zayıflamaya (dB) dönüştürür.
     %0 -> n=2.50, +0.0 dB
-    %100 -> n=3.40, +18.0 dB
+    %20 -> n=2.68, +3.6 dB
+    >%20 -> n=2.50 + 0.9*c, sabit ek kayıp 3.6 dB ile sınırlı (şehir/liman çifte cezası önlenir)
     """
     c = float(np.clip(clutter_pct, 0.0, 100.0)) / 100.0
     n_exp = 2.5 + 0.9 * c
-    clutter_loss_db = 18.0 * c
+    clutter_loss_db = 18.0 * c if clutter_pct <= 20.0 else min(18.0 * c, 3.6)
     return round(n_exp, 4), round(clutter_loss_db, 4)
 
 
@@ -520,6 +521,15 @@ def analyze_fresnel_profile(
             "building_height_m": round(max(0.0, float(building_height_m)), 2),
         }
 
+    elev_arr = np.asarray(elevations_m, dtype=float)
+    if n_pts >= 5 and float(np.max(elev_arr) - np.min(elev_arr)) < 8.0:
+        smoothed = elev_arr.copy()
+        for idx in range(1, n_pts - 1):
+            smoothed[idx] = float(np.median(elev_arr[idx - 1 : idx + 2]))
+        elevations_m = smoothed
+    else:
+        elevations_m = elev_arr
+
     d1 = distances_m
     d2 = total_d - distances_m
     earth_bulge = (d1 * d2) / (2.0 * EFFECTIVE_EARTH_RADIUS_M)
@@ -580,8 +590,12 @@ def calculate_ns_itu_p453(temp_c: float, rh_pct: float, pressure_hpa: float) -> 
     return 77.6 / t_k * (pressure_hpa + 4810.0 * e_hpa / t_k)
 
 
-def compute_wet_foliage_loss_db(rh_pct: float, precip_mm: float) -> float:
-    """Nem >%75 veya yağış >0 ise ıslak bitki örtüsü için +1.0..+4.0 dB ek zayıflama, aksi halde 0."""
+def compute_wet_foliage_loss_db(
+    rh_pct: float, precip_mm: float, ndvi: float | None = None
+) -> float:
+    """Nem >%75 veya yağış >0 ise ıslak bitki örtüsü için +1.0..+4.0 dB ek zayıflama, aksi halde 0 (NDVI < 0.25 ise 0)."""
+    if ndvi is not None and float(ndvi) < 0.25:
+        return 0.0
     if rh_pct <= 75.0 and precip_mm <= 0.0:
         return 0.0
     frac = max(min(precip_mm / 2.0, 1.0), min(max((rh_pct - 75.0) / 25.0, 0.0), 1.0))
@@ -624,6 +638,8 @@ def _cached_simulate_link_core(
     shadowing_sigma_db: float = SHADOWING_SIGMA_DB,
     building_height_m: float = 0.0,
     target_margin_db: float = 10.0,
+    cable_loss_db: float = CABLE_MISC_LOSS_DB,
+    enable_two_ray: bool = False,
 ) -> dict[str, Any]:
     """1.000–1.000.000 tekrarlı Monte Carlo PDR, 60 kutulu RSSI histogramı ve deterministik link bütçesi çekirdeği."""
     mod = MODULE_PROFILES[module_key]
@@ -635,15 +651,28 @@ def _cached_simulate_link_core(
 
     fspl_1m = 20.0 * math.log10((4.0 * math.pi) / LAMBDA_M)
     d_eff = max(float(dist_m), 1.0)
+    h_tx_eff = max(float(h_tx_m), 0.5)
+    h_rx_eff = max(float(h_rx_m), 0.5)
+    d_c = (4.0 * h_tx_eff * h_rx_eff) / LAMBDA_M
+    two_ray_active = bool(
+        enable_two_ray
+        and float(clutter_pct) <= 25.0
+        and float(diffraction_loss_db) == 0.0
+        and d_eff > d_c
+    )
+    if two_ray_active:
+        base_path_loss_db = 40.0 * math.log10(d_eff) - 20.0 * math.log10(h_tx_eff * h_rx_eff)
+    else:
+        base_path_loss_db = fspl_1m + 10.0 * n_exp * math.log10(d_eff)
+
     path_loss_db = (
-        fspl_1m
-        + 10.0 * n_exp * math.log10(d_eff)
+        base_path_loss_db
         + clutter_loss_db
         + crop_loss_db
         + bldg_loss_db
         + float(extra_loss_db)
         + diffraction_loss_db
-        + CABLE_MISC_LOSS_DB
+        + float(cable_loss_db)
     )
 
     eirp_dbm = mod["tx_power_dbm"] + g_tx_dbi
@@ -706,6 +735,7 @@ def _cached_simulate_link_core(
         "crop_loss_db": round(crop_loss_db, 2),
         "building_loss_db": round(bldg_loss_db, 2),
         "diffraction_loss_db": round(diffraction_loss_db, 2),
+        "two_ray_active": two_ray_active,
         "path_loss_db": round(path_loss_db, 2),
         "rssi_mean_dbm": round(rssi_mean_val, 2),
         "rssi_det_dbm": round(float(rssi_det_dbm), 2),
@@ -741,6 +771,8 @@ def simulate_link(
     shadowing_sigma_db: float = SHADOWING_SIGMA_DB,
     building_height_m: float = 0.0,
     target_margin_db: float = 10.0,
+    cable_loss_db: float = CABLE_MISC_LOSS_DB,
+    enable_two_ray: bool = False,
 ) -> dict[str, Any]:
     """
     Tek bir RF bağlantısı için Deterministik Link Bütçesi + 1.000–1.000.000 tekrarlı Monte Carlo
@@ -763,6 +795,8 @@ def simulate_link(
         shadowing_sigma_db=float(shadowing_sigma_db),
         building_height_m=float(building_height_m),
         target_margin_db=float(target_margin_db),
+        cable_loss_db=float(cable_loss_db),
+        enable_two_ray=bool(enable_two_ray),
     )
     out = dict(core)
     out["fresnel"] = fresnel_info
@@ -878,6 +912,8 @@ def _evaluate_network_impl(
     mc_trials = int(params.get("mc_trials", MONTE_CARLO_TRIALS))
     shadowing_sigma_db = float(params.get("shadowing_sigma_db", SHADOWING_SIGMA_DB))
     target_margin_db = float(params.get("target_margin_db", 10.0))
+    cable_loss_db = float(params.get("cable_loss_db", CABLE_MISC_LOSS_DB))
+    enable_two_ray = bool(params.get("enable_two_ray", False))
     packet_interval_min = float(params.get("packet_interval_min", 60.0))
     alarm_attempts = max(1, min(3, int(params.get("alarm_attempts", 1))))
     gw_elev_m: float | None = None
@@ -971,6 +1007,8 @@ def _evaluate_network_impl(
             shadowing_sigma_db=shadowing_sigma_db,
             building_height_m=building_height_m,
             target_margin_db=target_margin_db,
+            cable_loss_db=cable_loss_db,
+            enable_two_ray=enable_two_ray,
         )
         direct_results[nid] = {
             "node": node,
@@ -1082,6 +1120,8 @@ def _evaluate_network_impl(
                 shadowing_sigma_db=shadowing_sigma_db,
                 building_height_m=building_height_m,
                 target_margin_db=target_margin_db,
+                cable_loss_db=cable_loss_db,
+                enable_two_ray=enable_two_ray,
             )
 
             e2e_pdr = (hop_sim["pdr_pct"] / 100.0) * (r_sim["pdr_pct"] / 100.0) * 100.0
@@ -1420,6 +1460,8 @@ def evaluate_network(
         ("mc_trials", int(params.get("mc_trials", MONTE_CARLO_TRIALS))),
         ("shadowing_sigma_db", round(float(params.get("shadowing_sigma_db", SHADOWING_SIGMA_DB)), 2)),
         ("target_margin_db", round(float(params.get("target_margin_db", 10.0)), 2)),
+        ("cable_loss_db", round(float(params.get("cable_loss_db", CABLE_MISC_LOSS_DB)), 2)),
+        ("enable_two_ray", bool(params.get("enable_two_ray", False))),
         ("packet_interval_min", round(float(params.get("packet_interval_min", 60.0)), 2)),
         ("alarm_attempts", int(params.get("alarm_attempts", 1))),
     )
@@ -2356,6 +2398,8 @@ def evaluate_field_validation_csv(
     sigma_db = float(params.get("shadowing_sigma_db", SHADOWING_SIGMA_DB))
     mc_trials = min(int(params.get("mc_trials", MONTE_CARLO_TRIALS)), 100_000)
     target_margin_db = float(params.get("target_margin_db", 10.0))
+    cable_loss_db = float(params.get("cable_loss_db", CABLE_MISC_LOSS_DB))
+    enable_two_ray = bool(params.get("enable_two_ray", False))
 
     sim_nodes = [r for r in network_result.get("nodes", []) if not r.get("is_failed_relay")]
     nodes_by_lower = {str(r["name"]).strip().lower(): r for r in sim_nodes}
@@ -2424,6 +2468,8 @@ def evaluate_field_validation_csv(
                 shadowing_sigma_db=sigma_db,
                 building_height_m=bldg_h,
                 target_margin_db=target_margin_db,
+                cable_loss_db=cable_loss_db,
+                enable_two_ray=enable_two_ray,
             )
             eff_dist = float(meas_dist)
             label = raw_name or f"Nokta {int(idx) + 1} ({eff_dist:.0f} m)"

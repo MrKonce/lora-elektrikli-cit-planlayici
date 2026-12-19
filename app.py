@@ -774,6 +774,8 @@ def _init_session_state() -> None:
         "w_g_gw_dbi": 3,
         "w_h_node_m": 2.5,
         "w_g_node_dbi": 2,
+        "w_cable_loss_db": 2.0,
+        "w_enable_two_ray": False,
         "w_analysis_date": datetime.date.today(),
         "w_crop_code": "AYCICEGI",
         "w_season_mode": "Takvim & Uydu Otomatik (Güncel)",
@@ -1452,12 +1454,12 @@ def main() -> None:
         )
 
         h_gw_m = st.slider(
-            "Ev / Gateway Anten Yüksekliği (m)",
+            "Ev / Gateway — Zeminden Toplam Anten Yüksekliği (bina + direk, m)",
             2.0,
             MAX_ANTENNA_HEIGHT_M,
             step=0.5,
             key="w_h_gw_m",
-            help="Kırsal direk kurulumları için 2–15 m, çatı/bina üstü kurulumlar için 50 m'ye kadar ayarlanabilir.",
+            help="Zeminden Toplam Anten Yüksekliği (bina + direk, m): Kırsal direk kurulumları için 2–15 m, çatı/bina üstü kurulumlar için 50 m'ye kadar ayarlanabilir.",
         )
         g_gw_dbi = float(
             st.selectbox(
@@ -1470,13 +1472,13 @@ def main() -> None:
         node_count = len(st.session_state.nodes)
         multi_node_mode = node_count >= 2
         h_node_m = st.slider(
-            "Varsayılan Tarla / Düğüm Anten Yüksekliği (m)",
+            "Varsayılan Tarla / Düğüm — Zeminden Toplam Anten Yüksekliği (bina + direk, m)",
             0.5,
             MAX_ANTENNA_HEIGHT_M,
             step=0.5,
             key="w_h_node_m",
             disabled=multi_node_mode,
-            help="2+ tarla düğümü varken düğümler aşağıdaki 'Anten Yüksekliği & Kazanç' panelinden ayrı yönetilir.",
+            help="Zeminden Toplam Anten Yüksekliği (bina + direk, m). 2+ tarla düğümü varken düğümler aşağıdaki 'Anten Yüksekliği & Kazanç' panelinden ayrı yönetilir.",
         )
         g_node_dbi = float(
             st.selectbox(
@@ -1485,6 +1487,21 @@ def main() -> None:
                 format_func=lambda g: NODE_ANTENNA_OPTIONS.get(int(g), f"{g} dBi"),
                 key="w_g_node_dbi",
                 disabled=multi_node_mode,
+            )
+        )
+        _cable_loss_labels = {
+            2.0: "Standart (2.0 dB)",
+            0.5: "Kısa/Doğrudan (0.5 dB)",
+            1.5: "LMR-400 10m (1.5 dB)",
+            2.5: "RG58 5m (2.5 dB)",
+            4.0: "Uzun RG58 10m (4.0 dB)",
+        }
+        cable_loss_db = float(
+            st.selectbox(
+                "Kablo & Konnektör Kaybı",
+                options=list(_cable_loss_labels.keys()),
+                format_func=lambda v: _cable_loss_labels.get(float(v), f"{v:.1f} dB"),
+                key="w_cable_loss_db",
             )
         )
         if node_count == 1:
@@ -1499,7 +1516,7 @@ def main() -> None:
                 if not multi_node_mode:
                     st.caption("Tek düğüm modunda üstteki genel varsayılan anten ayarları aktiftir (düğüm bazlı panel pasif).")
                 else:
-                    st.caption("Her tarla/röle/bina düğümü için ayrı anten yüksekliği (0.5–50.0 m) ve kazanç (Omni / Yagi dBi):")
+                    st.caption("Her tarla/röle/bina düğümü için zeminden toplam anten yüksekliği (bina + direk, 0.5–50.0 m) ve kazanç (Omni / Yagi dBi):")
                 for nd in st.session_state.nodes:
                     nid = int(nd["id"])
                     if f"hnode_{nid}" not in st.session_state:
@@ -1811,6 +1828,11 @@ def main() -> None:
             key="w_use_weather",
             help="Yüksek nem (>%75) veya yağışta ıslak bitki örtüsü için +1…+4 dB ek zayıflama uygular.",
         )
+        enable_two_ray = st.checkbox(
+            "Açık Tarla Yeryüzü Yansıması (Two-Ray)",
+            key="w_enable_two_ray",
+            help="Açık tarlada (yoğunluk ≤ %25) ve kırınım yokken (0 dB) kırılma mesafesi sonrasında Two-Ray yeryüzü yansıması modelini uygular.",
+        )
         sidebar_duty_slot = st.empty()
 
         st.divider()
@@ -1821,7 +1843,9 @@ def main() -> None:
         )
 
     weather = _cached_weather(round(st.session_state.gateway["lat"], 3), round(st.session_state.gateway["lon"], 3))
-    wet_loss_db = compute_wet_foliage_loss_db(weather["rh_pct"], weather["precip_mm"])
+    s2_info = st.session_state.get("sentinel_info")
+    s2_ndvi = s2_info.get("mean_ndvi") if isinstance(s2_info, dict) and s2_info.get("ok") else None
+    wet_loss_db = compute_wet_foliage_loss_db(weather["rh_pct"], weather["precip_mm"], ndvi=s2_ndvi)
     n_s = calculate_ns_itu_p453(weather["temp_c"], weather["rh_pct"], weather["pressure_hpa"])
 
     params = {
@@ -1831,6 +1855,8 @@ def main() -> None:
         "g_gw_dbi": g_gw_dbi,
         "h_node_m": h_node_m,
         "g_node_dbi": g_node_dbi,
+        "cable_loss_db": cable_loss_db,
+        "enable_two_ray": enable_two_ray,
         "clutter_pct": clutter_pct,
         "crop_height_m": 0.0 if is_urban_mode else crop_height_m,
         "building_height_m": effective_building_height_m,
